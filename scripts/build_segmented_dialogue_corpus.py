@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
-from lm_experiment_utils import write_json
+from corpus_utils import write_json
 
 
 _DISPLAY_MATH_PATTERN = re.compile(r"(?s)\$\$.*?\$\$")

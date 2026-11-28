@@ -1,32 +1,16 @@
-# Jakal-Net
+# Jakal-Net V2.3
 
-Jakal-Net is a PyTorch research repository for adding a shared, inner-product
-knowledge module to a causal Transformer language model.
+**Query-Coupled Hierarchical Memory Network** implemented in PyTorch.
 
-The current model is `CausalMemoryLM`. Older Progressive-B, propagation-stack,
-and hierarchical B-memory designs are still visible in Git history and some
-archived experiment files, but they are not the architecture implemented by
-the current source tree.
+Jakal-Net combines a global softmax **Context Encoder**, a query-based
+**Inference Core**, and an independent, dynamic **Memory Network**. `JakalNet` and
+`CausalMemoryLM` select this architecture.
 
-## Contents
-
-- [Installation](#installation)
-- [Quick start](#quick-start)
-- [Current architecture](#current-architecture)
-- [Recurrent trace](#recurrent-trace)
-- [Model configuration](#model-configuration)
-- [Training](#training)
-- [Current experiment status](#current-experiment-status)
-- [Repository layout](#repository-layout)
-- [Testing](#testing)
-- [Known limitations](#known-limitations)
-- [License](#license)
+Earlier architectures and experiment launchers are available in Git history.
+The current source tree contains V2.3 only. Previous experiment results do not
+establish V2.3 quality or speed; fresh training is required.
 
 ## Installation
-
-Python 3.10 or newer is recommended.
-
-### Linux or macOS
 
 ```bash
 python3 -m venv .venv
@@ -35,351 +19,294 @@ python -m pip install -r requirements.txt
 export PYTHONPATH=src
 ```
 
-### Windows PowerShell
+Python 3.10+ is recommended. Install the PyTorch wheel appropriate for your CPU
+or CUDA environment. On Windows, activate `.venv\Scripts\Activate.ps1` and set
+`$env:PYTHONPATH = "src"`.
 
-```powershell
-py -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-$env:PYTHONPATH = "src"
-```
-
-Install a CUDA-enabled PyTorch build separately when training on NVIDIA GPUs.
-The pinned base requirement is intended for the repository's existing
-environment and may need to be replaced with the wheel matching the local CUDA
-toolkit.
+Core training requires PyTorch and `tokenizers`. Install optional corpus and
+Hugging Face tools with `pip install -r requirements-data.txt`; install
+`tensorboard` separately to use `--tensorboard`. A CUDA compiler or vendored
+kernel library is not required.
 
 ## Quick start
 
-The library API accepts token IDs with shape `[batch, sequence]` and returns
-causal next-token logits.
-
 ```python
 import torch
+from jakal_net import JakalNet
 
-from jakal_net import CausalMemoryLM, MemoryScanOutput
+model = JakalNet(vocab_size=16_384)
+x = torch.randint(0, 16_384, (2, 128))
+first = model(x, return_memory_state=True)
+print(first.logits.shape)  # [2, 128, 16384]
+print([m.shape for m in first.memory_state])
+# [torch.Size([2, 256, 256]), torch.Size([2, 64, 256]), torch.Size([2, 16, 256])]
 
-model = CausalMemoryLM(
-    vocab_size=16_384,
-    dim=512,
-    max_seq_len=512,
-    transformer_layers=6,
-    transformer_heads=8,
-    knowledge_memory_size=4_096,
-    knowledge_hops=1,
-)
-
-input_ids = torch.randint(0, 16_384, (2, 128))
-output = model(
-    input_ids,
-    return_memory_state=True,
-)
-
-assert isinstance(output, MemoryScanOutput)
-print(output.logits.shape)          # torch.Size([2, 128, 16384])
-print(output.memory_state[0].shape) # torch.Size([2, 6, 8, 4096])
-```
-
-Pass `output.memory_state` into the next chunk from the same document. Use
-`reset_mask` to clear selected batch rows at document boundaries.
-
-```python
-next_ids = torch.randint(0, 16_384, (2, 128))
-next_output = model(
-    next_ids,
-    memory_state=output.memory_state,
-    reset_mask=torch.tensor([False, True]),
+# Subsequent chronological chunks of the same documents:
+next_x = torch.randint(0, 16_384, (2, 128))
+second = model(
+    next_x,
+    memory_state=first.recurrent_state,
+    reset_mask=torch.tensor([False, True]),  # row 1 starts a new document
     return_memory_state=True,
 )
 ```
 
-## Current architecture
+With no output flags, `model(x)` returns logits. `return_memory_state=True`
+returns a `MemoryScanOutput` with the next memory tensors. `return_layers=True`
+also exposes the context representation in `sequence_layer` and normalized
+final inference representation in `query_layer`. `return_logits=False` skips
+the vocabulary projection for chunked-head loss. `update_memory=False` returns
+the incoming, optionally reset states without forming new memories.
 
-Each block is a pre-norm causal Transformer block with a knowledge update
-inserted between self-attention and the feed-forward network.
+Runtime memory belongs to the caller; a forward pass never mutates supplied
+states or model weights. Fresh rows use distinct learned slot seeds. Reset
+rows at document boundaries and keep each batch row attached to its own stream.
+Save the returned memory tensors separately from `model.state_dict()` when
+saving a live session. Calls without returned states discard memory updates.
 
-```text
-hidden
-  -> layer norm
-  -> causal multi-head self-attention
-  -> shared knowledge lookup and attention mixing
-  -> shared relation propagation
-  -> layer-specific knowledge readout
-  -> gated residual update
-  -> feed-forward network
+## Architecture
+
+![Jakal-Net V2.3](docs/architecture.svg)
+
+1. **Context Encoding:** token and position embeddings, followed by global
+   softmax attention and SwiGLU FFNs, each with pre-RMSNorm and residuals.
+2. **Memory-assisted Inference:** linearly project the normalized inference
+   state to `qg, qa`; ask every memory module; sum per-memory projected responses;
+   apply a residual SwiGLU State FFN. Repeat for each inference stage.
+3. **Output:** normalize the final inference state and compute logits.
+4. **Memory Formation:** project the final state, write to fast memory, perform
+   internal Memory Interaction, then adjacent Inter-Memory Queries. Return the
+   updated tensors for the next chunk.
+
+Every inference stage reads **the same incoming memory snapshot**. Memory
+formation happens after the current logits, preventing a causal LM from reading
+future tokens through a memory updated from that same chunk. Global attention
+is causal by default; `causal=False` enables bidirectional context for encoder
+experiments. A task-specific classification head is not included.
+
+### JAttn
+
+Only memory-related attention uses JAttn. Each head computes
+
+```math
+S_g = Q_g K_g^T / \sqrt{d_h}, \qquad S_a = Q_a K_a^T / \sqrt{d_h}
 ```
 
-Let:
-
-- `B` be batch size
-- `T` be sequence length
-- `D` be Transformer width
-- `H` be the number of attention heads
-- `K` be the number of knowledge slots
-
-`K` in this document means knowledge-slot count. It is not the Key tensor from
-the usual attention notation `Q`, `K`, and `V`.
-
-### 1. Shared knowledge lookup
-
-Every Transformer layer has its own attention projection weights. The model
-extracts that layer's Query projection:
-
-```text
-Q_l = LayerNorm(H_l) W_Q,l                    [B, T, D]
+```math
+A = \operatorname{SiLU}(S_g) \odot S_a, \qquad
+\widetilde A_{ij} = \frac{A_{ij}}{1 + \sum_k |A_{ik}|}, \qquad
+R = \widetilde A V.
 ```
 
-It compares each query with one shared table of knowledge vectors:
+Queries are linear projections of normalized requester states. Each answering
+module owns its key and value projections. Signed weights permit positive and
+negative contributions. There is no softmax, top-k routing, or stored slot
+adjacency matrix. JAttn is **dense**: dynamically computing connections does
+not make their computation sparse. Scores and denominators accumulate in
+float32 for fp16/bf16 input projections.
 
-```text
-M                                                  [K, D]
-A_l = Q_l M^T                                 [B, T, K]
-```
+### Memory Network
 
-`M` is shared by all Transformer layers. With
-`knowledge_memory_size=4096`, it contains 4,096 learned vectors.
+Memory is indexed **fast → intermediate → slow**. Each module supports
+`query(state)`, `ask(qg, qa, state)`, `interact(state)`, and
+`update(state, response)`. States have shape `[batch, slots, memory_dim]`;
+optional `memory_dims` supports distinct widths with a common query space.
 
-### 2. Mixing with Transformer attention
-
-The lookup activations are propagated across tokens with the causal
-self-attention probabilities from the same layer:
-
-```text
-P_l,h                                           [B, T, T]
-S_l,h = P_l,h A_l                              [B, T, K]
-```
-
-The model mixes direct lookup, attention-shared activation, and the trace
-carried from the previous document chunk:
-
-```text
-T_l,h = (1 - alpha_l,h) A_l
-        + alpha_l,h S_l,h
-        + gamma_l,h C_l,h
-
-T_l = mean_h(T_l,h)                            [B, T, K]
-```
-
-`alpha` and `gamma` are learned per layer and per head. Their logits start at
-`-2` and `-4`, respectively, so the initial sigmoid values are approximately
-`0.119` and `0.018`.
-
-### 3. Shared relation propagation
-
-All layers and hops share one dense relation matrix:
-
-```text
-E                                                  [K, K]
-Z_l = activation(T_l E)                        [B, T, K]
-```
-
-For `knowledge_hops > 1`, the model applies the same `E` again and adds each
-extra hop through a learned residual gate.
-
-### 4. Layer-specific readout
-
-The lookup table and relation matrix are shared, but each layer has its own
-readout matrix:
-
-```text
-V_l                                                [K, D]
-delta_l = Z_l V_l                              [B, T, D]
-```
-
-A learned scalar controls the knowledge residual in each layer:
-
-```text
-g_l = sigmoid(a_l)
-H'_l = H_attention,l + g_l delta_l
-```
-
-Each `a_l` is initialized to zero, so every layer starts with `g_l = 0.5`.
-The feed-forward network consumes `H'_l`.
-
-### Parameter sharing
-
-| Parameter | Shape | Sharing |
+| Requester | Responder | Role |
 | --- | --- | --- |
-| Knowledge vectors `M` | `[K, D]` | Shared by every layer |
-| Relation matrix `E` | `[K, K]` | Shared by every layer and hop |
-| Knowledge readout `V_l` | `[K, D]` | Separate for each layer |
-| Residual gate logit `a_l` | scalar | Separate for each layer |
-| Attention projections | `D -> Q/K/V` | Separate for each layer |
-| Trace mixing logits | `[layers, heads]` | Separate for each layer and head |
+| Intermediate | Fast | Memory Consolidation |
+| Slow | Intermediate | Memory Consolidation |
+| Fast | Intermediate | Memory Refinement |
+| Intermediate | Slow | Memory Refinement |
+| Inference Core | Every module | Memory Retrieval |
 
-## Recurrent trace
+Inter-Memory Query paths read a single snapshot after writing and internal
+interaction. Responses are projected separately per path, summed per requester,
+and applied once. This synchronous schedule makes results independent of loop
+order; information advances one adjacent level per such exchange.
 
-The model retains the final token's mixed knowledge activation for every layer
-and attention head:
+All writes and interactions use gated interpolation:
 
-```text
-trace shape = [B, layers, H, K]
+```math
+G = \sigma(W_g[M;C] + b_g), \qquad
+M' = M + \alpha G \odot (\widehat M - M).
 ```
 
-Training code carries this state between chunks from the same document and
-detaches it between optimization steps. The trace is reset at document
-boundaries. This gives the knowledge path chunk-to-chunk state without
-backpropagating through the full document history.
+Writes and inter-memory updates use a SwiGLU candidate from `[M; C]`. Internal
+interaction uses `U = M + C`, then candidate `U + FFN(RMSNorm(U))`, followed by
+the same gated update. Only fast memory accepts external writes.
 
-## Model configuration
-
-The main constructor is `jakal_net.CausalMemoryLM`.
+## Configuration
 
 | Argument | Default | Meaning |
-| --- | ---: | --- |
-| `dim` | `512` | Token and Transformer hidden width |
-| `max_seq_len` | `2048` | Maximum input chunk length |
-| `transformer_layers` | `6` | Number of augmented Transformer blocks |
-| `transformer_heads` | `8` | Causal self-attention heads |
-| `transformer_dropout` | `0.0` | Attention and FFN dropout |
-| `feed_forward_hidden_mult` | `4.0` | FFN hidden-width multiplier |
-| `knowledge_memory_size` | `2048` | Number of shared knowledge vectors, `K` |
-| `knowledge_hops` | `1` | Number of applications of the relation graph |
-| `knowledge_activation` | `relu` | `relu`, `gelu`, or `softplus` |
+| --- | --- | --- |
+| `dim` | 256 | Context and inference width |
+| `context_layers` | 2 | Global softmax attention blocks |
+| `inference_stages` | 4 | Query, Response Fusion, State FFN rounds |
+| `heads` | 4 | Context and memory attention heads |
+| `ff_dim` | 768 | SwiGLU hidden width |
+| `memory_slots` | `(256, 64, 16)` | Fast, intermediate, slow slots |
+| `memory_update_rates` | `(0.5, 0.1, 0.01)` | Per-update interpolation rates |
+| `memory_dims` | `None` | Defaults each memory width to `dim` |
+| `share_inference_weights` | `False` | Reuse one stage across all inference rounds |
+| `causal` | `True` | Mask future tokens in global context attention |
+| `dropout` | 0 | Context and inference residual dropout |
+| `max_seq_len` | 2048 | Maximum context length per chunk |
 | `tie_embedding_head` | `True` | Share token embedding and LM-head weights |
 
-`MemoryScanOutput` contains logits, recurrent state, and optional compatibility
-`Layer` views. `ModelRecurrentState` is the typed wrapper for recurrent state.
-`CausalHierarchicalMemoryLM` remains as an alias of `CausalMemoryLM` for older
-callers.
+Slot counts, rates, and module count are experiment settings. If changing module
+count, supply matching slot, width, and rate lists. Rates apply to each operation,
+not once to the combined effect of an entire chunk.
 
 ## Training
 
-The training entry point is `scripts/train_causal_memory_lm.py`. It supports
-plain text, JSONL, Hugging Face datasets, and pretokenized files or shard
-directories.
-
-The memory-model CLI derives its actual Transformer depth from:
-
-```text
-total layers = --s-layers + --prediction-layers
-```
-
-Those option names are retained for checkpoint and command compatibility. The
-current model does not split them into separate sequence and prediction stacks.
-
-Example using a pretokenized dataset:
+One training loop uses **AdamW with a constant learning rate**, a fixed batch
+size, and fixed chronological memory spans. Every chunk contributes an LM loss.
+There are no curriculum stages, parameter-freezing schedules, learning-rate
+schedules, optimizer variants, automatic batch-size searches, or training
+prefetch modes.
 
 ```bash
 PYTHONPATH=src python scripts/train_causal_memory_lm.py \
-  --pretokenized-dir artifacts/wiki6m_hf16k/pretokenized_seq512 \
-  --device cuda \
-  --precision bf16 \
-  --model-kind causal_memory \
-  --seq-len 512 \
-  --dim 1024 \
-  --s-layers 10 \
-  --prediction-layers 0 \
-  --transformer-heads 8 \
-  --knowledge-memory-size 4096 \
-  --knowledge-hops 1 \
-  --knowledge-activation relu \
-  --feed-forward-hidden-mult 3 \
-  --batch-size 8 \
-  --grad-accum-steps 8 \
-  --learning-rate 2e-4 \
-  --optimizer adamw_fused \
-  --tensorboard \
-  --run-name knowledge-k4096-h1
+  --text-file corpus.txt --steps 1000 \
+  --output-dir artifacts/training_runs/v2_3
 ```
 
-Use the explicit Transformer baseline for ablation:
+Use `--device cuda --precision bf16` on a compatible NVIDIA GPU. `--device auto`
+selects CUDA when available and CPU otherwise; fp32 is the portable default.
+`--jsonl-source` can be repeated for JSONL corpora, including dialogue records.
+Raw data uses a byte-BPE tokenizer by default; `--vocab-size` and
+`--tokenizer-prefix` control its vocabulary and cache. Optional Hugging Face
+support uses `--tokenizer hf_auto --hf-tokenizer-model PATH_OR_ID`.
+
+| Training option | Default | Meaning |
+| --- | --- | --- |
+| `--steps` | 1000 | Total optimizer updates, including restored updates |
+| `--batch-size` | 4 | Independent document streams per rank |
+| `--memory-span` | 2 | Connected chronological chunks per backward pass |
+| `--grad-accum-steps` | 1 | Spans accumulated per optimizer update |
+| `--learning-rate` | 0.0003 | Constant AdamW learning rate |
+| `--weight-decay` | 0.01 | AdamW weight decay |
+| `--grad-clip` | 1.0 | Gradient norm limit |
+| `--loss-chunk-size` | 256 | CUDA vocabulary-logit block size in token positions |
+| `--eval-interval` | 100 | Evaluate after this many optimizer updates |
+| `--checkpoint-interval` | 100 | Save `last.pt` at this interval and at the end |
+
+Memory spans must contain **at least two connected chunks** so later losses
+train the earlier post-inference writer. Each batch row keeps its own document
+and advances in order; rows reset when their documents end. Document order is
+shuffled between traversals. Memory is detached after each backward pass.
+If a row starts a new document on every chunk, it provides no cross-chunk
+writer signal. An update consumes `batch_size × memory_span × grad_accum_steps`
+chunks per rank. There is no epoch estimator or stage-dependent step budget.
+
+### Runtime optimizations
+
+Memory key/value projections are computed once per incoming snapshot and reused
+across inference stages. Inter-memory paths also share snapshot projections and
+requester queries. These caches are local to one forward and keep their autograd
+graphs; no runtime states are detached or stored inside the model. Context
+attention passes the causal hint to PyTorch's SDPA backend.
+
+On CUDA, the trainer skips the full vocabulary output and computes LM-head loss
+in `--loss-chunk-size` blocks. Only the projection and cross-entropy are
+recomputed during backward, bounding their vocabulary activation storage. For
+2048 token positions and vocabulary 16,384, one fp32 logits block goes from
+128 MiB to at most 16 MiB with the default 256-position blocks. This is a bound
+on one logits allocation, not a measured reduction in total VRAM. CPU uses one
+ordinary dense head loss because recomputation was slower in the measured CPU
+workload. Masking and the training objective remain the same.
+
+New CUDA runs select fused AdamW and use non-blocking batch copies. Loss logging
+copies a scalar to CPU once per optimizer step; evaluation avoids per-chunk loss
+copies and skips the final memory update in each document. Model parameter names
+and versioned checkpoint layout are unchanged. Execution tuning does not add
+new training stages or schedules.
+
+A single-thread CPU synthetic benchmark measured about 11% higher throughput
+(1260 to 1401 tokens/s); CPU peak RSS was essentially unchanged. CUDA speed,
+actual VRAM use, and multi-rank communication have not been measured. See the
+[optimization validation](reports/2026-11-28-training-optimization.md) for the
+workload, raw results, and numerical comparisons.
+
+```bash
+python scripts/benchmark_training.py --device cpu --steps 10 --warmup 3
+```
+
+### Existing data and preprocessing
+
+`--pretokenized-path cache.pt` reads one existing flat-v2 tokenized cache.
+`--pretokenized-dir shards/` indexes existing flat-v2 shards and loads token
+tensors lazily through one cache; `--max-loaded-shards` defaults to 2.
+`--seq-len` must match the stored chunk length.
+
+Corpus builders, `train_hf_fast_bpe_tokenizer.py`, `build_pretokenized_cache.py`,
+and `pretokenize_causal_memory_shards.py` remain available. Their parsing,
+tokenization, masks, and cache serialization live in `scripts/training_data.py`
+and no longer import the trainer. Offline data preparation can still use
+workers; it does not add alternate execution paths to the training loop.
+
+### Evaluation and resume
+
+Validation uses held-out documents, resets memory for each document, and
+reports token-weighted loss. A single long input document is split into
+disjoint chronological chunk groups when there are no separate documents.
+`history.jsonl` records losses and the constant LR. `--tensorboard` optionally
+writes the same scalar metrics.
+
+Resume with the same data, tokenizer, model, and fixed training arguments:
 
 ```bash
 PYTHONPATH=src python scripts/train_causal_memory_lm.py \
-  --pretokenized-dir artifacts/wiki6m_hf16k/pretokenized_seq512 \
-  --device cuda \
-  --precision bf16 \
-  --model-kind transformer \
-  --seq-len 512 \
-  --dim 1024 \
-  --transformer-layers 10 \
-  --transformer-heads 8 \
-  --transformer-ff-mult 3 \
-  --batch-size 8 \
-  --grad-accum-steps 8 \
-  --learning-rate 2e-4 \
-  --optimizer adamw_fused \
-  --tensorboard \
-  --run-name transformer-baseline
+  --text-file corpus.txt --steps 2000 \
+  --output-dir artifacts/training_runs/v2_3 \
+  --resume artifacts/training_runs/v2_3/last.pt
 ```
 
-`--disable-memory` and `--disable-memory-read` are compatibility flags from the
-older architecture. They do not provide a clean current-model ablation. Use
-`--model-kind transformer` instead.
+A checkpoint includes weights, AdamW state, runtime memory, document-row
+positions, shuffle state, and random-number states. Resume checks its model
+and training configuration and its source-file fingerprint. Dropout training
+has an exact CPU resume regression test. Checkpoints from earlier trainer
+implementations are incompatible; flat-v2 data caches remain usable.
 
-Inspect training logs with:
+`torchrun` is supported through its standard rank environment variables.
+Each rank saves its own `last.rankN.pt` alongside rank 0's `last.pt`; preserve
+all files and the same world size for resume. Intermediate chunk forwards and
+accumulation steps defer DDP synchronization until their shared backward.
+Local reducer tests use one rank and an identity communication hook; actual
+multi-rank communication, CUDA/TPU parity, and compiled execution are unverified.
 
-```bash
-tensorboard --logdir artifacts/training_runs
-```
+## Complexity and limitations
 
-## Current experiment status
+For input length `N`, total memory slots `M`, width `d`, and `L` inference
+stages, attention costs are `O(N²d)` per context block, `O(LNMd)` for retrieval,
+`O(NMd)` for writing, `O(Σ n_l² d)` for internal interaction, and
+`O(Σ n_i n_j d)` for configured inter-memory paths. Projection and FFN costs
+are additional. Explicit runtime memory uses `O(Md)` elements per batch row
+when widths match. The full architecture is quadratic in input length.
 
-The curated June 2026 runs are stored under `reports/logs_202606/`.
-
-| Run | Model | Best validation loss | Step |
-| --- | --- | ---: | ---: |
-| `base` | 10-layer Transformer baseline | `2.7341` | `143200` |
-| `h1` | Post-lookup attention sharing, `K=4096`, one hop | `2.7888` | `84200` |
-| `h2` | Residual two-hop knowledge path | No validation captured | `100` last copied |
-
-The runs have different lengths, so their final best values are not a fair
-head-to-head comparison. At the shared 84,200-step checkpoint, `h1` reached
-`2.7888` while `base` was at `2.8512`. The knowledge model was ahead by
-`0.0624` validation loss at equal steps, but it was about 4.23 times slower in
-wall-clock time. The two-hop run was archived too early to compare.
-
-## Repository layout
-
-| Path | Purpose |
-| --- | --- |
-| `src/jakal_net/causal_memory_lm.py` | Transformer and shared knowledge module |
-| `src/jakal_net/core.py` | Compatibility `Layer` and `LayerDelta` containers |
-| `scripts/train_causal_memory_lm.py` | Data loading, training, evaluation, and checkpoints |
-| `scripts/tokenizer_utils.py` | Byte-BPE and Hugging Face tokenizer support |
-| `scripts/pretokenize_causal_memory_shards.py` | Pretokenized shard generation |
-| `tests/` | `unittest` coverage |
-| `reports/logs_202606/` | Curated baseline and knowledge-module logs |
-| `artifacts/` | Generated datasets, runs, checkpoints, and local logs |
-| `native/` | Historical optional C++/CUDA extension source |
-
-Treat `artifacts/` as generated data. Do not commit large datasets,
-checkpoints, TensorBoard runs, or local CUDA packages.
+Learned positional embeddings restart within each chunk; this implementation
+does not carry a context-attention KV cache. Persistence requires explicit
+state passing. Whether memory replacement improves generalization, or fewer
+context-attention blocks improve speed at comparable quality, is unverified.
 
 ## Testing
 
-Run the full suite:
-
 ```bash
 PYTHONPATH=src python -m unittest discover -s tests
+PYTHONPATH=src python scripts/smoke_test.py --device cpu
 ```
 
-Run only the model tests:
+Tests cover JAttn math and gradients, causality, independent batch state,
+resets, distinct memory widths, sharing, checkpoint round trips, bf16 forward
+and backward, and writer gradients through the trainer's two-chunk loss path.
+Trainer tests cover chronological row state, lazy cache parity, exact resume,
+writer updates, fixed CLI options, and local DDP reducer bookkeeping.
 
-```bash
-PYTHONPATH=src python -m unittest discover -s tests -p "test_causal_memory_lm.py"
-```
+See [cleanup validation](reports/2026-11-28-training-cleanup.md) and
+[optimization validation](reports/2026-11-28-training-optimization.md) for checks.
 
-The test suite checks output and trace shapes, document-boundary resets,
-multi-hop execution, internal diagnostics, Query-based knowledge lookup, and
-pretrained embedding initialization.
-
-## Known limitations
-
-- The relation matrix is dense. Its parameter and compute cost grow as
-  `O(K^2)`.
-- `knowledge_relation_rank` is a compatibility argument. The current model
-  does not implement a low-rank relation matrix.
-- `knowledge_beta_dim` is retained in the constructor and CLI but is not used
-  by the current attention-sharing calculation.
-- The knowledge lookup uses the Transformer's Query projection. It does not
-  use the attention Key projection as the lookup vector.
-- Several training flags and scripts still carry names from the removed
-  propagation and hierarchical-memory implementations.
-- The current knowledge path uses PyTorch tensor operations. The native source
-  tree is not a fused implementation of this architecture.
-
-## License
-
-See [LICENSE](LICENSE).
+Core code is in `src/jakal_net/`, training utilities in `scripts/`, architecture
+notes in `docs/`, and historical outputs in `artifacts/` and `reports/`.
+See [the architecture specification](docs/architecture-v2.3.md) for the naming
+migration and execution contract. License: [MIT](LICENSE).

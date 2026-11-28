@@ -62,9 +62,7 @@ class ByteBPEVocab:
     def token_id(self, piece: str) -> int:
         idx = self.tokenizer.token_to_id(piece)
         if idx is None:
-            raise ValueError(
-                f"Tokenizer {self.vocab_path} does not contain required token {piece!r}."
-            )
+            raise ValueError(f"Tokenizer {self.vocab_path} does not contain required token {piece!r}.")
         return int(idx)
 
 
@@ -93,9 +91,7 @@ class HFTokenizerVocab:
     def token_id(self, piece: str) -> int:
         idx = self.tokenizer.convert_tokens_to_ids(piece)
         if idx is None or int(idx) < 0:
-            raise ValueError(
-                f"Tokenizer {self.model_path} does not contain required token {piece!r}."
-            )
+            raise ValueError(f"Tokenizer {self.model_path} does not contain required token {piece!r}.")
         return int(idx)
 
 
@@ -234,19 +230,11 @@ def build_tokenizer(
     text_path: str | None,
     tokenizer: str,
     subword_vocab_size: int,
-    subword_model_type: str,
     tokenizer_prefix: str | None,
-    subword_character_coverage: float,
-    subword_input_sentence_size: int = 0,
-    subword_num_threads: int = 0,
     user_defined_symbols: Sequence[str] = (),
     hf_tokenizer_model: str | None = None,
     hf_trust_remote_code: bool = False,
 ) -> tuple[object, str, Path | None]:
-    del subword_model_type
-    del subword_character_coverage
-    del subword_input_sentence_size
-    del subword_num_threads
     if tokenizer == "byte_bpe":
         byte_bpe_vocab = build_byte_bpe_vocab(
             text,
@@ -418,9 +406,7 @@ def _byte_bpe_special_tokens(tokenizer: Any) -> tuple[str, ...]:
     if not isinstance(vocab, dict):
         return ()
     specials = [
-        token
-        for token in vocab.keys()
-        if isinstance(token, str) and re.fullmatch(r"<\|[^|\n]+\|>", token)
+        token for token in vocab.keys() if isinstance(token, str) and re.fullmatch(r"<\|[^|\n]+\|>", token)
     ]
     return tuple(sorted(specials, key=len, reverse=True))
 
@@ -431,7 +417,9 @@ def _byte_bpe_special_pattern(special_tokens: Sequence[str]) -> re.Pattern[str] 
     return re.compile("|".join(re.escape(token) for token in special_tokens))
 
 
-def _ensure_byte_bpe_special_tokens(tokenizer: Any, required_special_tokens: Sequence[str]) -> tuple[str, ...]:
+def _ensure_byte_bpe_special_tokens(
+    tokenizer: Any, required_special_tokens: Sequence[str]
+) -> tuple[str, ...]:
     missing_special_tokens = [
         token for token in required_special_tokens if tokenizer.token_to_id(token) is None
     ]
@@ -496,9 +484,7 @@ def _init_byte_bpe_encode_worker(
         _BYTE_BPE_WORKER_TOKENIZER,
         required_special_tokens,
     )
-    _BYTE_BPE_WORKER_SPECIAL_PATTERN = _byte_bpe_special_pattern(
-        _BYTE_BPE_WORKER_SPECIAL_TOKENS
-    )
+    _BYTE_BPE_WORKER_SPECIAL_PATTERN = _byte_bpe_special_pattern(_BYTE_BPE_WORKER_SPECIAL_TOKENS)
 
 
 def _encode_byte_bpe_text_worker(text: str) -> list[int]:
@@ -568,9 +554,7 @@ def encode_text_in_chunks(
         if not chunks:
             return torch.empty(0, dtype=torch.long)
         batch_size = max(1, min(64, len(chunks)))
-        chunk_batches = [
-            chunks[index : index + batch_size] for index in range(0, len(chunks), batch_size)
-        ]
+        chunk_batches = [chunks[index : index + batch_size] for index in range(0, len(chunks), batch_size)]
         with ProcessPoolExecutor(
             max_workers=workers,
             initializer=_init_byte_bpe_encode_worker,
@@ -595,8 +579,7 @@ def encode_text_in_chunks(
                 _encode_byte_bpe_preserving_specials(
                     vocab.tokenizer,
                     chunk,
-                    special_tokens=vocab.special_tokens
-                    or _byte_bpe_special_tokens(vocab.tokenizer),
+                    special_tokens=vocab.special_tokens or _byte_bpe_special_tokens(vocab.tokenizer),
                     special_pattern=vocab.special_pattern,
                 ),
                 dtype=torch.long,

@@ -8,12 +8,9 @@ from typing import Any
 
 from datasets import load_dataset
 
-from train_causal_memory_lm import _segment_message_content_exact
+from training_data import _segment_message_content_exact
 
-
-DEFAULT_DIALOGUE_SOURCES = (
-    "ultrachat=HuggingFaceH4/ultrachat_200k||train_sft|messages|role|content",
-)
+DEFAULT_DIALOGUE_SOURCES = ("ultrachat=HuggingFaceH4/ultrachat_200k||train_sft|messages|role|content",)
 
 
 def _apply_shard(dataset: Any, *, num_shards: int, shard_index: int) -> Any:
@@ -98,7 +95,9 @@ def build_plain_dialogue_record(*, source: str, messages: list[dict[str, Any]]) 
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build a plain text-only dialogue corpus from HF chat datasets.")
+    parser = argparse.ArgumentParser(
+        description="Build a plain text-only dialogue corpus from HF chat datasets."
+    )
     parser.add_argument("--output", required=True)
     parser.add_argument("--hf-dialogue-source", action="append", default=[])
     parser.add_argument("--source-label", action="append", default=[])

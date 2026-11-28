@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from lm_experiment_utils import write_json
+from corpus_utils import write_json
 
 
 DEFAULT_REASONING_SOURCES = (

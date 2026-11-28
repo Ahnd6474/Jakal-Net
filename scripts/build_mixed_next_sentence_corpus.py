@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
-from lm_experiment_utils import _extract_text_from_json_record, write_json
+from corpus_utils import _extract_text_from_json_record, write_json
 from tokenizer_utils import DialoguePairText, _pairs_from_record, make_next_sentence_pairs
 
 
