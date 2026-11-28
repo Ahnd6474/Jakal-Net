@@ -69,6 +69,7 @@ except ImportError:
 
 from jakal_net import Layer, describe_device, resolve_device
 from jakal_net.causal_memory_lm import CausalMemoryLM, MemoryScanOutput, ModelRecurrentState
+from jakal_net.legacy_causal_memory_lm import CausalMemoryLM as LegacyCausalMemoryLM
 
 try:
     from torch.utils.tensorboard import SummaryWriter
@@ -4348,7 +4349,23 @@ def override_batch_reset(batch: DocumentBatch, *, reset_all: bool) -> DocumentBa
     )
 
 
+def build_query_memory_model(args: argparse.Namespace, *, vocab_size: int) -> CausalMemoryLM:
+    """Build V2.3 from the same arguments saved in training checkpoints."""
+    return CausalMemoryLM(
+        vocab_size=vocab_size, dim=args.dim, max_seq_len=args.seq_len,
+        context_layers=args.context_layers, inference_stages=args.inference_stages,
+        heads=args.transformer_heads, ff_dim=args.ff_dim,
+        dropout=args.transformer_dropout, memory_slots=args.memory_slots,
+        memory_dims=args.memory_dims, memory_update_rates=args.memory_update_rates,
+        share_inference_weights=args.share_inference_weights,
+    )
+
+
 def build_run_name(args: argparse.Namespace) -> str:
+    if args.model_kind == "causal_memory":
+        slots = "-".join(map(str, args.memory_slots))
+        return (f"jakal-v2.3-c{args.context_layers}-i{args.inference_stages}"
+                f"-m{slots}-dim{args.dim}-seq{args.seq_len}")
     transformer_layers = resolve_transformer_layers(args)
     if args.model_kind == "transformer":
         return (
@@ -4972,7 +4989,7 @@ def initialize_model_embedding_from_hf(
     if AutoModelForCausalLM is None or AutoModel is None:
         raise ImportError("transformers is required to load HF pretrained embeddings.")
     base_model = unwrap_model(model)
-    if not isinstance(base_model, CausalMemoryLM):
+    if not isinstance(base_model, (CausalMemoryLM, LegacyCausalMemoryLM)):
         raise TypeError("HF embedding init requires a CausalMemoryLM-compatible model.")
     hf_model: object
     try:
@@ -5729,13 +5746,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=1337)
 
     parser.add_argument("--seq-len", type=int, default=2048)
-    parser.add_argument("--dim", type=int, default=384)
-    parser.add_argument("--model-kind", choices=("causal_memory", "transformer"), default="causal_memory")
+    parser.add_argument("--dim", type=int, default=256)
+    parser.add_argument("--model-kind", choices=("causal_memory", "legacy_causal_memory", "transformer"), default="causal_memory")
     parser.add_argument("--transformer-layers", type=int, default=5)
-    parser.add_argument("--transformer-heads", type=int, default=6)
+    parser.add_argument("--transformer-heads", "--heads", type=int, default=4)
     parser.add_argument("--transformer-ff-mult", type=float, default=4.0)
     parser.add_argument("--transformer-dropout", type=float, default=0.0)
-    parser.add_argument("--s-layers", type=int, default=2)
+    parser.add_argument("--context-layers", type=int, default=2)
+    parser.add_argument("--inference-stages", type=int, default=4)
+    parser.add_argument("--ff-dim", type=int, default=768)
+    parser.add_argument("--share-inference-weights", action="store_true")
+    parser.add_argument("--memory-dims", type=int, nargs="+")
+    parser.add_argument("--memory-update-rates", type=float, nargs="+", default=[0.5, 0.1, 0.01])
+    parser.add_argument("--s-layers", type=int, default=2, help="Legacy model only.")
     parser.add_argument("--memory-slots", type=int, nargs="+", default=[256, 64, 16])
     parser.add_argument("--memory-update-intervals", type=int, nargs="+")
     parser.add_argument("--knowledge-memory-size", type=int, default=2048)
@@ -5830,7 +5853,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--feed-forward-pre-norm", action="store_true")
     parser.add_argument("--knowledge-nodes", type=int, default=0)
 
-    parser.add_argument("--batch-size", type=int, default=384)
+    parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--grad-accum-steps", type=int, default=1)
     parser.add_argument(
         "--distributed-replicate-global-batches",
@@ -5916,11 +5939,11 @@ def parse_args() -> argparse.Namespace:
         help="Interval for TensorBoard eval sample text logging. Set larger than eval-interval to reduce overhead.",
     )
     parser.add_argument("--eval-documents", type=int, default=8)
-    parser.add_argument("--curriculum-stage1-ratio", type=float, default=0.1)
-    parser.add_argument("--curriculum-stage2-ratio", type=float, default=0.4)
+    parser.add_argument("--curriculum-stage1-ratio", type=float, default=0.0)
+    parser.add_argument("--curriculum-stage2-ratio", type=float, default=0.0)
     parser.add_argument("--curriculum-stage1-span", type=int, default=1)
-    parser.add_argument("--curriculum-stage2-span", type=int, default=1)
-    parser.add_argument("--curriculum-stage3-span", type=int, default=1)
+    parser.add_argument("--curriculum-stage2-span", type=int, default=2)
+    parser.add_argument("--curriculum-stage3-span", type=int, default=2)
 
     parser.add_argument("--output-root", default="artifacts/training_runs")
     parser.add_argument("--run-name")
@@ -6347,10 +6370,14 @@ def main() -> None:
         int(args.curriculum_stage2_span),
         int(args.curriculum_stage3_span),
     )
-    args.curriculum_stage1_span = 1
-    args.curriculum_stage2_span = 1
-    args.curriculum_stage3_span = 1
-    forced_document_span_policy = "all_stage_spans_fixed_to_1"
+    forced_document_span_policy = "respect_cli"
+    if min(requested_stage_spans) < 1:
+        raise ValueError("curriculum document spans must be positive.")
+    if args.model_kind == "causal_memory":
+        if args.disable_memory or args.disable_memory_read or args.disable_feed_forward_layers:
+            raise ValueError("V2.3 requires memory retrieval and SwiGLU FFNs; use --model-kind transformer for a baseline.")
+        if args.curriculum_stage2_span < 2 or args.curriculum_stage3_span < 2:
+            raise ValueError("V2.3 memory training requires stage2/stage3 spans >= 2 to train post-inference memory updates.")
     if args.pretokenize_workers < 0:
         raise ValueError("pretokenize-workers must be non-negative.")
     if args.pretokenized_load_workers <= 0:
@@ -6431,12 +6458,6 @@ def main() -> None:
         f"rank={rank} | local_rank={local_rank} | world_size={world_size}",
         flush=True,
     )
-    if requested_stage_spans != (1, 1, 1):
-        print(
-            "warning | overriding requested curriculum document spans to 1 | "
-            f"requested={requested_stage_spans}",
-            flush=True,
-        )
     global_stage1_batch_size = args.stage1_batch_size or args.batch_size
     global_stage2_batch_size = args.stage2_batch_size or args.batch_size
     global_stage3_batch_size = args.stage3_batch_size or args.batch_size
@@ -6897,9 +6918,11 @@ def main() -> None:
             ff_mult=args.transformer_ff_mult,
             dropout=args.transformer_dropout,
         ).to(device)
+    elif args.model_kind == "causal_memory":
+        model = build_query_memory_model(args, vocab_size=vocab_size).to(device)
     else:
         total_transformer_layers = resolve_transformer_layers(args)
-        model = CausalMemoryLM(
+        model = LegacyCausalMemoryLM(
             vocab_size=vocab_size,
             dim=args.dim,
             max_seq_len=args.seq_len,
@@ -6942,9 +6965,18 @@ def main() -> None:
             f"optimizer={args.optimizer}",
             flush=True,
         )
+    elif args.model_kind == "causal_memory":
+        print(
+            f"model=jakal_net_v2.3 | params={parameter_count:,} | dim={args.dim} | "
+            f"context_layers={args.context_layers} | inference_stages={args.inference_stages} | "
+            f"heads={args.transformer_heads} | ff_dim={args.ff_dim} | "
+            f"memory_slots={args.memory_slots} | memory_update_rates={args.memory_update_rates} | "
+            f"share_inference_weights={args.share_inference_weights}",
+            flush=True,
+        )
     else:
         print(
-            f"model=causal_memory_doc | params={parameter_count:,} | dim={args.dim} | seq_len={args.seq_len} | "
+            f"model=legacy_causal_memory_doc | params={parameter_count:,} | dim={args.dim} | seq_len={args.seq_len} | "
             f"layers={total_transformer_layers} | heads={args.transformer_heads} | "
             f"ff_mult={args.feed_forward_hidden_mult:g} | dropout={args.transformer_dropout:g} | "
             f"scan_backend={args.scan_backend} | scan_checkpoint_chunk_size={args.scan_checkpoint_chunk_size} | "

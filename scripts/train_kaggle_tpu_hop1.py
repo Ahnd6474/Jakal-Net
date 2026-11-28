@@ -21,7 +21,7 @@ from torch import Tensor
 from torch.nn import functional as F
 from torch.utils.data import DataLoader, Dataset, DistributedSampler
 
-from jakal_net import CausalMemoryLM
+from jakal_net.legacy_causal_memory_lm import CausalMemoryLM
 
 
 class TokenBlockDataset(Dataset[tuple[Tensor, Tensor]]):

@@ -81,6 +81,7 @@ wc -l "$BUILD_ROOT"/*.jsonl
 
 echo "[train] starting"
 "$PYTHON_EXE" scripts/train_causal_memory_lm.py \
+  --model-kind legacy_causal_memory \
   --jsonl-source "$BUILD_ROOT/plain_dialogue_half.jsonl" \
   --jsonl-source "$BUILD_ROOT/pure_code_half.jsonl" \
   --jsonl-source "$BUILD_ROOT/pure_math_half.jsonl" \

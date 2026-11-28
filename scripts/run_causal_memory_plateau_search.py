@@ -607,7 +607,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--pretokenize-workers", type=int, default=8)
     parser.add_argument("--seq-len", type=int, default=512)
     parser.add_argument("--dim", type=int, default=384)
-    parser.add_argument("--model-kind", choices=("causal_memory", "transformer"), default="causal_memory")
+    parser.add_argument("--model-kind", choices=("legacy_causal_memory", "transformer"), default="legacy_causal_memory")
     parser.add_argument("--transformer-layers", type=int, default=5)
     parser.add_argument("--transformer-heads", type=int, default=6)
     parser.add_argument("--transformer-ff-mult", type=float, default=4.0)

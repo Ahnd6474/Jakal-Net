@@ -1,266 +1,221 @@
+import argparse
+import io
+import math
+from pathlib import Path
 import sys
 import unittest
-from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import torch
+from torch.nn import functional as F
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
-from train_causal_memory_lm import initialize_model_embedding_from_hf  # noqa: E402
-
-from jakal_net.causal_memory_lm import (  # noqa: E402
-    CausalMemoryLM,
-    MemoryScanOutput,
-    ModelRecurrentState,
-    ValueNormStateProjection,
+from jakal_net import CausalMemoryLM, JakalNet, JAttn, MemoryScanOutput
+from train_causal_memory_lm import (
+    DocumentBatch, build_query_memory_model, build_run_name, detach_memory_state,
+    parse_args, run_model,
 )
 
 
-class CausalMemoryLMTests(unittest.TestCase):
-    def test_forward_returns_logits_layers_and_trace_state(self) -> None:
-        torch.manual_seed(7)
-        model = CausalMemoryLM(
-            vocab_size=32,
-            dim=16,
-            max_seq_len=12,
-            transformer_layers=2,
-            transformer_heads=4,
-            knowledge_memory_size=24,
-            knowledge_beta_dim=8,
-            knowledge_relation_rank=6,
-        )
-        token_ids = torch.randint(0, 32, (2, 5))
+def small_model(**kwargs):
+    config = dict(vocab_size=24, dim=12, max_seq_len=16, context_layers=2,
+                  inference_stages=2, heads=3, ff_dim=24,
+                  memory_slots=(8, 4, 2), memory_update_rates=(0.5, 0.1, 0.01))
+    config.update(kwargs)
+    return CausalMemoryLM(**config)
 
-        output = model(token_ids, return_memory_state=True, return_layers=True)
 
+class JAttnTests(unittest.TestCase):
+    def test_signed_math_matches_manual_multihead_operator(self):
+        attention = JAttn(4, 4, 2).double()
+        with torch.no_grad():
+            for projection in (attention.kg, attention.ka, attention.value):
+                projection.weight.copy_(torch.eye(4))
+        memory = torch.tensor([[[1., 0., 1., 0.], [0., 1., 0., 1.]]], dtype=torch.double)
+        qg = torch.ones(1, 1, 4, dtype=torch.double)
+        qa = torch.tensor([[[2., -3., -1., 4.]]], dtype=torch.double)
+        sg = torch.ones(1, 2, 1, 2, dtype=torch.double) / math.sqrt(2)
+        sa = torch.tensor([[[[2., -3.]], [[-1., 4.]]]], dtype=torch.double) / math.sqrt(2)
+        raw = F.silu(sg) * sa
+        expected = raw / (1 + raw.abs().sum(-1, keepdim=True))
+        weights = attention.connection_weights(qg, qa, memory)
+        torch.testing.assert_close(weights, expected)
+        self.assertTrue((weights < 0).any())
+        self.assertTrue((weights.abs().sum(-1) < 1).all())
+        torch.testing.assert_close(attention(qg, qa, memory), expected.reshape(1, 1, 4))
+
+    def test_zero_query_is_finite_and_zero(self):
+        attention = JAttn(6, 8, 2)
+        q = torch.zeros(2, 3, 8)
+        result = attention(q, q, torch.randn(2, 4, 6))
+        self.assertTrue(torch.equal(result, torch.zeros_like(result)))
+
+    def test_double_precision_gradcheck(self):
+        torch.manual_seed(8)
+        attention = JAttn(2, 2, 1).double()
+        inputs = tuple(torch.randn(1, n, 2, dtype=torch.double, requires_grad=True) for n in (2, 2, 3))
+        self.assertTrue(torch.autograd.gradcheck(attention, inputs))
+
+
+class QueryMemoryTests(unittest.TestCase):
+    def setUp(self):
+        torch.manual_seed(19)
+
+    def test_default_architecture_and_external_state_shapes(self):
+        model = CausalMemoryLM(vocab_size=32)
+        self.assertIs(JakalNet, CausalMemoryLM)
+        self.assertEqual(len(model.context_encoder), 2)
+        self.assertEqual(len(model.inference_core), 4)
+        self.assertFalse(any('relation' in name for name, _ in model.named_parameters()))
+        states = model.initialize_memory_state(2)
+        self.assertEqual([s.shape for s in states], [(2, 256, 256), (2, 64, 256), (2, 16, 256)])
+        self.assertFalse(torch.equal(states[0][:, 0], states[0][:, 1]))
+
+    def test_forward_supports_distinct_memory_widths_and_state_roundtrip(self):
+        model = small_model(memory_dims=(10, 6, 4))
+        ids = torch.randint(24, (2, 5))
+        output = model(ids, return_memory_state=True, return_layers=True)
         self.assertIsInstance(output, MemoryScanOutput)
-        self.assertEqual(output.logits.shape, (2, 5, 32))
+        self.assertEqual(output.logits.shape, (2, 5, 24))
+        self.assertEqual([s.shape for s in output.memory_state], [(2, 8, 10), (2, 4, 6), (2, 2, 4)])
+        self.assertIsNone(output.knowledge_state)
+        self.assertEqual(output.query_layer.val.shape, (2, 5, 12))
+        next_output = model(ids, memory_state=output.recurrent_state, return_memory_state=True)
+        self.assertFalse(torch.allclose(output.logits, next_output.logits))
+
+    def test_future_suffix_cannot_affect_current_prefix(self):
+        model = small_model().eval()
+        prior = model(torch.randint(24, (2, 4)), return_memory_state=True).memory_state
+        ids = torch.randint(24, (2, 8))
+        changed = ids.clone()
+        changed[:, 4:] = (changed[:, 4:] + 7) % 24
+        a = model(ids, memory_state=prior, return_memory_state=True)
+        b = model(changed, memory_state=prior, return_memory_state=True)
+        prefix = model(ids[:, :4], memory_state=prior)
+        torch.testing.assert_close(a.logits[:, :4], b.logits[:, :4])
+        torch.testing.assert_close(a.logits[:, :4], prefix)
+        self.assertFalse(torch.allclose(a.memory_state[0], b.memory_state[0]))
+
+    def test_bidirectional_context_uses_future_tokens(self):
+        model = small_model(causal=False).eval()
+        a = torch.randint(24, (1, 5))
+        b = a.clone()
+        b[:, -1] = (b[:, -1] + 1) % 24
+        self.assertFalse(torch.allclose(model(a)[:, 0], model(b)[:, 0]))
+
+    def test_no_mutation_reset_and_batch_isolation(self):
+        model = small_model().eval()
+        ids = torch.randint(24, (2, 5))
+        prior = model(ids, return_memory_state=True).memory_state
+        copies = tuple(s.detach().clone() for s in prior)
+        params = {name: value.detach().clone() for name, value in model.named_parameters()}
+        output = model(ids, memory_state=prior, reset_mask=torch.tensor([True, False]), return_memory_state=True)
+        fresh = model(ids, return_memory_state=True)
+        carried_row = model(ids[1:], memory_state=tuple(s[1:] for s in prior), return_memory_state=True)
+        torch.testing.assert_close(output.logits[0], fresh.logits[0])
+        torch.testing.assert_close(output.logits[1:], carried_row.logits)
+        for actual, expected in zip(prior, copies):
+            torch.testing.assert_close(actual, expected)
+        for name, parameter in model.named_parameters():
+            torch.testing.assert_close(parameter, params[name])
+        for actual, expected in zip(output.memory_state, fresh.memory_state):
+            torch.testing.assert_close(actual[0], expected[0])
+
+    def test_reads_use_incoming_snapshot_and_updates_can_be_disabled(self):
+        model = small_model().eval()
+        ids = torch.randint(24, (2, 5))
+        initial = model.initialize_memory_state(2)
+        saved = model(ids, memory_state=initial, return_memory_state=True)
+        frozen = model(ids, memory_state=initial, return_memory_state=True, update_memory=False)
+        torch.testing.assert_close(saved.logits, frozen.logits)
+        for actual, expected in zip(frozen.memory_state, initial):
+            torch.testing.assert_close(actual, expected)
+        self.assertTrue(any(not torch.equal(a, b) for a, b in zip(saved.memory_state, initial)))
+
+    def test_zero_update_rates_freeze_every_memory_operation(self):
+        model = small_model(memory_update_rates=(0., 0., 0.))
+        initial = model.initialize_memory_state(2)
+        output = model(torch.randint(24, (2, 4)), memory_state=initial, return_memory_state=True)
+        for actual, expected in zip(output.memory_state, initial):
+            torch.testing.assert_close(actual, expected)
+
+    def test_memory_connections_cover_consolidation_and_refinement(self):
+        model = small_model()
+        self.assertEqual(set(model.memory_network.connections), {(0, 1), (1, 0), (1, 2), (2, 1)})
+
+    def test_shared_inference_parameters_and_single_memory(self):
+        model = small_model(share_inference_weights=True, memory_slots=(3,), memory_update_rates=(0.2,))
+        self.assertEqual(len(model.inference_core), 1)
+        output = model(torch.randint(24, (2, 4)), return_memory_state=True)
         self.assertEqual(len(output.memory_state), 1)
-        self.assertEqual(output.memory_state[0].shape, (2, 2, 4, 24))
-        self.assertEqual(model.knowledge_block.relation.shape, (24, 24))
-        self.assertEqual(model.knowledge_block.value.shape, (2, 24, 16))
-        self.assertEqual(model.knowledge_block.residual_gate_logit.shape, (2,))
-        self.assertTrue(
-            torch.equal(
-                torch.sigmoid(model.knowledge_block.residual_gate_logit),
-                torch.full((2,), 0.5),
-            )
-        )
-        self.assertIsNotNone(output.knowledge_state)
-        assert output.sequence_layer is not None
-        assert output.query_layer is not None
-        self.assertEqual(output.sequence_layer.val.shape, (2, 5, 16))
-        self.assertEqual(output.query_layer.val.shape, (2, 5, 16))
-        recurrent_state = output.recurrent_state
-        self.assertIsInstance(recurrent_state, ModelRecurrentState)
-        self.assertEqual(recurrent_state.memory_state[0].shape, (2, 2, 4, 24))
+        self.assertEqual(output.memory_state[0].shape, (2, 3, 12))
 
-    def test_initialize_memory_state_returns_zero_trace(self) -> None:
-        model = CausalMemoryLM(
-            vocab_size=16,
-            dim=8,
-            max_seq_len=8,
-            transformer_heads=1,
-            knowledge_memory_size=10,
-            knowledge_beta_dim=4,
-            knowledge_relation_rank=4,
-        )
+    def test_two_chunk_training_reaches_writer_interactions_and_all_queries(self):
+        model = small_model()
+        def batch(reset):
+            return DocumentBatch(context=torch.randint(24, (2, 5)), target=torch.randint(24, (2, 5)),
+                                 loss_mask=torch.ones(2, 5), reset_mask=torch.full((2,), reset))
+        _, _, state = run_model(model, batch(True), memory_state=None, precision='fp32', grad_enabled=True)
+        loss, _, state = run_model(model, batch(False), memory_state=state, precision='fp32', grad_enabled=True)
+        loss.backward()
+        missing = [name for name, p in model.named_parameters() if p.grad is None]
+        self.assertEqual(missing, [])
+        self.assertTrue(all(torch.isfinite(p.grad).all() for p in model.parameters()))
+        self.assertGreater(model.write_projection.weight.grad.abs().sum().item(), 0)
+        for memory in model.memory_network.memories:
+            self.assertGreater(memory.update_gate.weight.grad.abs().sum().item(), 0)
+        detached = detach_memory_state(state)
+        self.assertTrue(all(not s.requires_grad for s in detached.memory_state))
 
-        state = model.initialize_memory_state(3, device=torch.device("cpu"), dtype=torch.float32)
+    def test_mixed_precision_is_finite(self):
+        model = small_model()
+        with torch.autocast('cpu', dtype=torch.bfloat16):
+            first = model(torch.randint(24, (2, 4)), return_memory_state=True)
+            second = model(torch.randint(24, (2, 4)), memory_state=first.memory_state, return_memory_state=True)
+            second.logits.float().square().mean().backward()
+        self.assertTrue(torch.isfinite(second.logits).all())
+        self.assertTrue(all(torch.isfinite(s).all() for s in second.memory_state))
 
-        self.assertEqual(len(state), 1)
-        self.assertEqual(state[0].shape, (3, 6, 1, 10))
-        self.assertTrue(torch.equal(state[0], torch.zeros_like(state[0])))
+    def test_checkpoint_roundtrip_preserves_carried_results(self):
+        model = small_model().eval()
+        ids = torch.randint(24, (2, 5))
+        state = model(ids, return_memory_state=True).memory_state
+        data = io.BytesIO()
+        torch.save(dict(weights=model.state_dict(), memory=state), data)
+        data.seek(0)
+        saved = torch.load(data, weights_only=True)
+        restored = small_model().eval()
+        restored.load_state_dict(saved['weights'])
+        torch.testing.assert_close(restored(ids, memory_state=saved['memory']), model(ids, memory_state=state))
 
-    def test_carried_trace_changes_output_and_reset_mask_restores_fresh_path(self) -> None:
-        torch.manual_seed(11)
-        model = CausalMemoryLM(
-            vocab_size=24,
-            dim=12,
-            max_seq_len=10,
-            transformer_layers=2,
-            transformer_heads=3,
-            knowledge_memory_size=20,
-            knowledge_beta_dim=6,
-            knowledge_relation_rank=5,
-        )
-        token_ids = torch.randint(0, 24, (2, 6))
+    def test_invalid_configuration_and_states_fail_clearly(self):
+        for config in (dict(heads=5), dict(context_layers=0), dict(memory_slots=()),
+                       dict(memory_update_rates=(1.1, .1, .01)), dict(memory_dims=(8,))):
+            with self.subTest(config=config), self.assertRaises(ValueError):
+                small_model(**config)
+        model = small_model()
+        for ids in (torch.empty(2, 0, dtype=torch.long), torch.zeros(2, 17, dtype=torch.long)):
+            with self.assertRaises(ValueError):
+                model(ids)
+        with self.assertRaisesRegex(ValueError, '3 tensors'):
+            model(torch.zeros(2, 3, dtype=torch.long), memory_state=(torch.zeros(2, 8, 12),))
+        with self.assertRaisesRegex(ValueError, 'reset_mask'):
+            model(torch.zeros(2, 3, dtype=torch.long), reset_mask=torch.zeros(1))
+        with self.assertRaises(TypeError):
+            CausalMemoryLM(vocab_size=8, knowledge_memory_size=4)
 
-        fresh = model(token_ids, return_memory_state=True)
-        assert isinstance(fresh, MemoryScanOutput)
-        carried = model(
-            token_ids,
-            memory_state=fresh.memory_state,
-            reset_mask=torch.tensor([True, False], dtype=torch.bool),
-            return_memory_state=True,
-        )
-        assert isinstance(carried, MemoryScanOutput)
-
-        self.assertTrue(torch.allclose(carried.logits[0], fresh.logits[0]))
-        self.assertFalse(torch.allclose(carried.logits[1], fresh.logits[1]))
-
-    def test_collect_internal_stats_reports_trace_metrics_when_enabled(self) -> None:
-        torch.manual_seed(13)
-        model = CausalMemoryLM(
-            vocab_size=16,
-            dim=8,
-            max_seq_len=8,
-            knowledge_memory_size=12,
-            knowledge_beta_dim=4,
-            knowledge_relation_rank=4,
-        )
-        token_ids = torch.randint(0, 16, (2, 4))
-
-        model.set_track_stats(True)
-        _ = model(token_ids)
-        stats = model.collect_internal_stats()
-
-        self.assertIn("knowledge/gate_mean", stats)
-        self.assertIn("knowledge/beta_entropy", stats)
-        self.assertIn("knowledge/trace_rms", stats)
-        self.assertIn("knowledge/relation_rms", stats)
-
-    def test_scalar_residual_gate_receives_gradient(self) -> None:
-        torch.manual_seed(14)
-        model = CausalMemoryLM(
-            vocab_size=16,
-            dim=8,
-            max_seq_len=8,
-            transformer_layers=2,
-            transformer_heads=2,
-            knowledge_memory_size=12,
-            knowledge_beta_dim=4,
-            knowledge_relation_rank=4,
-        )
-        token_ids = torch.randint(0, 16, (2, 4))
-
-        logits = model(token_ids)
-        logits.square().mean().backward()
-
-        gradient = model.knowledge_block.residual_gate_logit.grad
-        self.assertIsNotNone(gradient)
-        assert gradient is not None
-        self.assertEqual(gradient.shape, (2,))
-        self.assertTrue(torch.isfinite(gradient).all())
-
-    def test_residual_two_hop_memory_path_runs_and_exposes_hop_gate(self) -> None:
-        torch.manual_seed(15)
-        model = CausalMemoryLM(
-            vocab_size=16,
-            dim=8,
-            max_seq_len=8,
-            transformer_layers=2,
-            transformer_heads=2,
-            knowledge_memory_size=12,
-            knowledge_beta_dim=4,
-            knowledge_hops=2,
-            knowledge_relation_rank=4,
-        )
-        token_ids = torch.randint(0, 16, (2, 4))
-
-        model.set_track_stats(True)
-        output = model(token_ids, return_memory_state=True)
-        stats = model.collect_internal_stats()
-
-        self.assertIsInstance(output, MemoryScanOutput)
-        self.assertEqual(model.knowledge_block.hop_residual_logit.shape, (2, 1))
-        self.assertIn("knowledge/hop_gate_mean", stats)
-
-    def test_memory_lookup_uses_attention_query_projection(self) -> None:
-        torch.manual_seed(17)
-        model = CausalMemoryLM(
-            vocab_size=16,
-            dim=8,
-            max_seq_len=8,
-            transformer_layers=1,
-            transformer_heads=2,
-            knowledge_memory_size=12,
-            knowledge_beta_dim=4,
-            knowledge_relation_rank=4,
-        )
-        token_ids = torch.randint(0, 16, (2, 4))
-        batch_size, seq_len = token_ids.shape
-        hidden_after_attention = torch.randn(batch_size, seq_len, model.dim)
-        attention_input = torch.randn(batch_size, seq_len, model.dim)
-        query_states = torch.randn(batch_size, seq_len, model.dim)
-        attention_probs = torch.softmax(
-            torch.randn(batch_size, model.transformer_heads, seq_len, seq_len),
-            dim=-1,
-        )
-
-        model.encoder_layers[0].attend = MagicMock(  # type: ignore[method-assign]
-            return_value=(hidden_after_attention, attention_input, attention_probs, query_states)
-        )
-        original_lookup = model.knowledge_block.lookup
-        model.knowledge_block.lookup = MagicMock(side_effect=original_lookup)  # type: ignore[method-assign]
-
-        _ = model(token_ids)
-
-        lookup_arg = model.knowledge_block.lookup.call_args[0][0]
-        self.assertTrue(torch.equal(lookup_arg, query_states))
-
-    def test_value_norm_state_projection_uses_vector_norm(self) -> None:
-        projection = ValueNormStateProjection()
-        val = torch.tensor([[[3.0, 4.0], [5.0, 12.0]]])
-
-        state = projection(val)
-
-        self.assertTrue(torch.allclose(state, torch.tensor([[[5.0], [13.0]]])))
-
-    def test_hf_embedding_init_copies_into_shared_embedding_table(self) -> None:
-        model = CausalMemoryLM(
-            vocab_size=4,
-            dim=3,
-            max_seq_len=8,
-            transformer_heads=1,
-            knowledge_memory_size=6,
-            knowledge_beta_dim=4,
-            knowledge_relation_rank=4,
-        )
-
-        class FakeTokenizer:
-            def get_vocab(self) -> dict[str, int]:
-                return {"tok0": 0, "tok1": 1, "tok2": 2, "tok3": 3}
-
-            def convert_tokens_to_ids(self, token: str) -> int:
-                return {"tok0": 0, "tok1": 1, "tok2": 2, "tok3": 3}[token]
-
-        class FakeVocab:
-            tokenizer = FakeTokenizer()
-
-        class FakeHFModel:
-            def __init__(self, weight: torch.Tensor) -> None:
-                self._weight = weight
-
-            def get_input_embeddings(self) -> object:
-                return type("Embeddings", (), {"weight": self._weight})()
-
-        hf_weight = torch.tensor(
-            [
-                [1.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0],
-                [0.0, 0.0, 1.0],
-                [1.0, 1.0, 1.0],
-            ],
-            dtype=torch.float32,
-        )
-
-        with patch("train_causal_memory_lm.AutoModelForCausalLM.from_pretrained", return_value=FakeHFModel(hf_weight)):
-            stats = initialize_model_embedding_from_hf(
-                model=model,
-                vocab=FakeVocab(),
-                model_name_or_path="fake-model",
-            )
-
-        self.assertEqual(stats, {"copied": 4, "skipped": 0})
-        self.assertTrue(torch.allclose(model.s_module.token_embedding.weight, hf_weight))
-        self.assertEqual(
-            model.lm_head.weight.data_ptr(),
-            model.s_module.token_embedding.weight.data_ptr(),
-        )
+    def test_training_cli_builds_v23_and_uses_two_chunk_spans(self):
+        with patch.object(sys, 'argv', ['train']):
+            args = parse_args()
+        self.assertEqual(args.curriculum_stage3_span, 2)
+        self.assertEqual(args.curriculum_stage1_ratio, 0)
+        model = build_query_memory_model(args, vocab_size=24)
+        self.assertEqual(model.memory_slots, (256, 64, 16))
+        self.assertEqual(model.dim, 256)
+        self.assertIn('jakal-v2.3-c2-i4', build_run_name(args))
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     unittest.main()

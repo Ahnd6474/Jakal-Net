@@ -105,7 +105,7 @@ run_nomemory() {
   "\$PY" scripts/train_causal_memory_lm.py \
     --pretokenized-path "\$PRETOK" \
     --device cuda --precision bf16 \
-    --model-kind causal_memory --s-layers 6 --memory-slots 384 96 24 --memory-update-intervals 1 2 4 --prediction-layers 3 \
+    --model-kind legacy_causal_memory --s-layers 6 --memory-slots 384 96 24 --memory-update-intervals 1 2 4 --prediction-layers 3 \
     --s-window 256 --prediction-window 64 --feed-forward-hidden-mult 2 --memory-topk 16 --memory-train-mode dense --memory-eval-mode topk --eval-topk 16 \
     --scan-backend auto --enable-fused-training --enable-scan-backward-cuda \
     --pairwise-kind low_rank_bilinear --route-kind low_rank_bilinear --pairwise-rank 128 --route-rank 96 --pairwise-heads 4 --route-heads 4 --implementation native \
@@ -124,7 +124,7 @@ run_noread() {
   "\$PY" scripts/train_causal_memory_lm.py \
     --pretokenized-path "\$PRETOK" \
     --device cuda --precision bf16 \
-    --model-kind causal_memory --s-layers 6 --memory-slots 384 96 24 --memory-update-intervals 1 2 4 --prediction-layers 3 \
+    --model-kind legacy_causal_memory --s-layers 6 --memory-slots 384 96 24 --memory-update-intervals 1 2 4 --prediction-layers 3 \
     --s-window 256 --prediction-window 64 --feed-forward-hidden-mult 2 --memory-topk 16 --memory-train-mode dense --memory-eval-mode topk --eval-topk 16 \
     --scan-backend auto --enable-fused-training --enable-scan-backward-cuda \
     --pairwise-kind low_rank_bilinear --route-kind low_rank_bilinear --pairwise-rank 128 --route-rank 96 --pairwise-heads 4 --route-heads 4 --implementation native \

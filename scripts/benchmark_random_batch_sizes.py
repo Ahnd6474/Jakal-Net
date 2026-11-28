@@ -11,7 +11,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from jakal_net.causal_memory_lm import CausalMemoryLM  # noqa: E402
+from jakal_net.legacy_causal_memory_lm import CausalMemoryLM  # noqa: E402
 from train_causal_memory_lm import (  # noqa: E402
     DocumentBatch,
     TransformerBaselineLM,
