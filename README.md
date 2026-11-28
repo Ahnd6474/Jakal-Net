@@ -176,6 +176,19 @@ the next training iteration. Reset document rows normally. If every row resets
 before chunk two, that span provides no writer learning signal. A single-chunk
 loss can train retrieval and inference, but cannot train the later writes.
 
+Epoch-size estimates include each stage's batch size **and document span**, so
+an iteration processing two batches counts both toward `--epochs`. Curriculum
+ratios weight their respective chunk consumption when sizing the run and its
+optimizer/LR schedules.
+
+For V2.3 DDP training, memory-free warmup skips memory formation and enables
+unused-parameter detection. Intermediate chunk forwards defer synchronization
+until the final chunk's backward; gradient accumulation retains its outer
+`no_sync` policy. Reducer regression tests cover repeated warmup steps, the
+transition to connected-memory training, and gradient accumulation using one
+local rank with an identity communication hook. Multi-rank communication and
+CUDA execution remain unvalidated.
+
 `--share-inference-weights`, `--memory-dims`, and the options above configure the
 new model. `--transformer-heads` remains an alias for `--heads`.
 `--model-kind transformer` selects the comparison Transformer. Use

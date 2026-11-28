@@ -584,6 +584,18 @@ def unwrap_model(model: torch.nn.Module) -> torch.nn.Module:
         return base_model
 
 
+def wrap_distributed_model(model: torch.nn.Module, *, device: torch.device) -> DistributedDataParallel:
+    # V2.3 can leave post-inference parameters unused during memory-free warmup.
+    # Detect unused parameters dynamically as the curriculum changes stages.
+    return DistributedDataParallel(
+        model,
+        device_ids=[device.index] if device.type == "cuda" else None,
+        output_device=device.index if device.type == "cuda" else None,
+        broadcast_buffers=False,
+        find_unused_parameters=isinstance(unwrap_model(model), CausalMemoryLM),
+    )
+
+
 def shard_sequence_for_rank(items: Sequence[Any], *, rank: int, world_size: int) -> list[Any]:
     if world_size <= 1:
         return list(items)
@@ -4395,15 +4407,18 @@ def estimate_stage_weighted_steps_per_epoch(
     stage1_batch_size: int,
     stage2_batch_size: int,
     stage3_batch_size: int,
+    stage1_span: int = 1,
+    stage2_span: int = 1,
+    stage3_span: int = 1,
 ) -> int:
     total_chunks = sum(len(document.chunks) for document in documents)
     stage1_weight = max(0.0, stage1_ratio)
     stage2_weight = max(0.0, stage2_ratio - stage1_ratio)
     stage3_weight = max(0.0, 1.0 - stage2_ratio)
     effective_examples_per_step = (
-        stage1_weight * max(1, stage1_batch_size)
-        + stage2_weight * max(1, stage2_batch_size)
-        + stage3_weight * max(1, stage3_batch_size)
+        stage1_weight * max(1, stage1_batch_size) * max(1, stage1_span)
+        + stage2_weight * max(1, stage2_batch_size) * max(1, stage2_span)
+        + stage3_weight * max(1, stage3_batch_size) * max(1, stage3_span)
     )
     return max(1, math.ceil(total_chunks / max(1.0, effective_examples_per_step)))
 
@@ -4417,6 +4432,9 @@ def estimate_stage_weighted_steps_per_epoch_flat(
     stage1_batch_size: int,
     stage2_batch_size: int,
     stage3_batch_size: int,
+    stage1_span: int = 1,
+    stage2_span: int = 1,
+    stage3_span: int = 1,
 ) -> int:
     total_chunks = 0
     for reference in documents:
@@ -4425,9 +4443,9 @@ def estimate_stage_weighted_steps_per_epoch_flat(
     stage2_weight = max(0.0, stage2_ratio - stage1_ratio)
     stage3_weight = max(0.0, 1.0 - stage2_ratio)
     effective_examples_per_step = (
-        stage1_weight * max(1, stage1_batch_size)
-        + stage2_weight * max(1, stage2_batch_size)
-        + stage3_weight * max(1, stage3_batch_size)
+        stage1_weight * max(1, stage1_batch_size) * max(1, stage1_span)
+        + stage2_weight * max(1, stage2_batch_size) * max(1, stage2_span)
+        + stage3_weight * max(1, stage3_batch_size) * max(1, stage3_span)
     )
     return max(1, math.ceil(total_chunks / max(1.0, effective_examples_per_step)))
 
@@ -5232,6 +5250,8 @@ def run_model(
     memory_state: Any | None,
     precision: str,
     grad_enabled: bool,
+    update_memory: bool = True,
+    synchronize_gradients: bool = True,
 ) -> tuple[torch.Tensor, float, Any | None]:
     base_model = unwrap_model(model)
     autocast_dtype = resolve_autocast_dtype(precision)
@@ -5248,7 +5268,13 @@ def run_model(
         else nullcontext()
     )
     grad_context = torch.enable_grad() if grad_enabled else torch.no_grad()
-    with grad_context:
+    ddp_forward_context = (
+        model.no_sync()
+        if isinstance(model, DistributedDataParallel) and not synchronize_gradients
+        else nullcontext()
+    )
+    memory_options = {"update_memory": update_memory} if isinstance(base_model, CausalMemoryLM) else {}
+    with grad_context, ddp_forward_context:
         with autocast_context:
             output = model(
                 batch.context,
@@ -5257,6 +5283,7 @@ def run_model(
                 return_memory_state=True,
                 return_layers=True,
                 return_logits=False,
+                **memory_options,
             )
             assert isinstance(output, MemoryScanOutput)
             if output.query_layer is None:
@@ -6628,6 +6655,9 @@ def main() -> None:
             stage1_batch_size=data_stage1_batch_size,
             stage2_batch_size=data_stage2_batch_size,
             stage3_batch_size=data_stage3_batch_size,
+            stage1_span=args.curriculum_stage1_span,
+            stage2_span=args.curriculum_stage2_span,
+            stage3_span=args.curriculum_stage3_span,
         )
         print("startup | estimate_steps_flat_done", flush=True)
         fixed_eval_documents_flat = sample_flat_documents_uniform_by_bucket(
@@ -6671,6 +6701,9 @@ def main() -> None:
             stage1_batch_size=data_stage1_batch_size,
             stage2_batch_size=data_stage2_batch_size,
             stage3_batch_size=data_stage3_batch_size,
+            stage1_span=args.curriculum_stage1_span,
+            stage2_span=args.curriculum_stage2_span,
+            stage3_span=args.curriculum_stage3_span,
         )
         print("startup | estimate_steps_done", flush=True)
         fixed_eval_documents = sample_documents_uniform_by_bucket(
@@ -7191,12 +7224,7 @@ def main() -> None:
         model = compiler(model, **compile_kwargs)
         print("startup | compile_model_done", flush=True)
     if distributed:
-        model = DistributedDataParallel(
-            model,
-            device_ids=[local_rank],
-            output_device=local_rank,
-            broadcast_buffers=False,
-        )
+        model = wrap_distributed_model(model, device=device)
         print("startup | ddp_wrap_done", flush=True)
 
     def create_live_batch_provider(
@@ -7433,6 +7461,8 @@ def main() -> None:
                         memory_state=current_memory_state,
                         precision=args.precision,
                         grad_enabled=True,
+                        update_memory=not stage.freeze_memory,
+                        synchronize_gradients=span_index == stage.document_span - 1,
                     )
                 loss_is_finite = bool(torch.isfinite(loss.detach()).item())
                 if not loss_is_finite:
