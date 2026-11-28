@@ -17,11 +17,11 @@ from typing import Sequence
 import torch
 import torch.distributed as dist
 from torch import nn
-from torch.nn import functional as F
 from torch.nn.parallel import DistributedDataParallel
 
 from jakal_net import CausalMemoryLM, MemoryScanOutput, ModelRecurrentState, resolve_device
 from tokenizer_utils import build_tokenizer, resolve_autocast_dtype
+from training_loss import chunked_lm_loss
 from training_data import (
     CAUSAL_DOC_SPECIAL_TOKENS,
     DocumentBatch,
@@ -127,10 +127,10 @@ def detach_memory_state(state: ModelRecurrentState | None) -> ModelRecurrentStat
 
 def move_batch(batch: DocumentBatch, device: torch.device) -> DocumentBatch:
     return DocumentBatch(
-        batch.context.to(device),
-        batch.target.to(device),
-        batch.loss_mask.to(device),
-        batch.reset_mask.to(device),
+        batch.context.to(device, non_blocking=device.type == "cuda"),
+        batch.target.to(device, non_blocking=device.type == "cuda"),
+        batch.loss_mask.to(device, non_blocking=device.type == "cuda"),
+        batch.reset_mask.to(device, non_blocking=device.type == "cuda"),
     )
 
 
@@ -142,6 +142,8 @@ def run_model(
     precision: str,
     grad_enabled: bool,
     synchronize_gradients: bool = True,
+    loss_chunk_size: int = 256,
+    update_memory: bool = True,
 ):
     dtype = resolve_autocast_dtype(precision)
     autocast = torch.autocast(batch.context.device.type, dtype=dtype) if dtype is not None else nullcontext()
@@ -152,15 +154,24 @@ def run_model(
     )
     with torch.set_grad_enabled(grad_enabled), sync, autocast:
         output = model(
-            batch.context, memory_state=memory_state, reset_mask=batch.reset_mask, return_memory_state=True
+            batch.context,
+            memory_state=memory_state,
+            reset_mask=batch.reset_mask,
+            return_memory_state=True,
+            return_layers=True,
+            return_logits=False,
+            update_memory=update_memory,
         )
         assert isinstance(output, MemoryScanOutput)
-        losses = F.cross_entropy(
-            output.logits.float().flatten(0, 1), batch.target.flatten(), reduction="none"
+        assert output.query_layer is not None
+        loss = chunked_lm_loss(
+            output.query_layer.val,
+            unwrap_model(model).lm_head.weight,
+            batch.target,
+            batch.loss_mask,
+            loss_chunk_size,
         )
-        weights = batch.loss_mask.flatten()
-        loss = (losses * weights).sum() / weights.sum().clamp_min(1)
-    return loss, float(loss.detach()), output.recurrent_state
+    return loss, loss.detach(), output.recurrent_state
 
 
 def train_step(
@@ -174,6 +185,7 @@ def train_step(
     memory_span: int,
     grad_accum_steps: int,
     grad_clip: float,
+    loss_chunk_size: int = 256,
     scaler=None,
 ) -> tuple[float, ModelRecurrentState]:
     optimizer.zero_grad(set_to_none=True)
@@ -195,14 +207,16 @@ def train_step(
                     precision=precision,
                     grad_enabled=True,
                     synchronize_gradients=index == memory_span - 1,
+                    loss_chunk_size=loss_chunk_size,
                 )
-                if not torch.isfinite(loss):
-                    raise RuntimeError("Non-finite training loss.")
                 losses.append(loss)
                 logged_losses.append(value)
             loss = torch.stack(losses).mean() / grad_accum_steps
             (scaler.scale(loss) if scaler is not None else loss).backward()
         memory_state = detach_memory_state(memory_state)
+    loss_value = float(torch.stack(logged_losses).mean())
+    if not math.isfinite(loss_value):
+        raise RuntimeError("Non-finite training loss.")
     if scaler is not None:
         scaler.unscale_(optimizer)
     nn.utils.clip_grad_norm_(model.parameters(), grad_clip, error_if_nonfinite=True)
@@ -211,17 +225,23 @@ def train_step(
         scaler.update()
     else:
         optimizer.step()
-    return sum(logged_losses) / len(logged_losses), memory_state
+    return loss_value, memory_state
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def evaluate(
-    model: nn.Module, documents: DocumentStore, *, device: torch.device, precision: str, limit: int
+    model: nn.Module,
+    documents: DocumentStore,
+    *,
+    device: torch.device,
+    precision: str,
+    limit: int,
+    loss_chunk_size: int = 256,
 ) -> float:
     model = unwrap_model(model)
     was_training = model.training
     model.eval()
-    total, count = 0.0, 0.0
+    total, count = torch.zeros((), device=device), 0.0
     try:
         for index in range(min(limit, len(documents))):
             state = None
@@ -237,16 +257,22 @@ def evaluate(
                     device,
                 )
                 _, value, state = run_model(
-                    model, batch, memory_state=state, precision=precision, grad_enabled=False
+                    model,
+                    batch,
+                    memory_state=state,
+                    precision=precision,
+                    grad_enabled=False,
+                    loss_chunk_size=loss_chunk_size,
+                    update_memory=position + 1 < documents.chunk_count(index),
                 )
-                tokens = float(batch.loss_mask.sum())
+                tokens = float(chunk.loss_mask.sum())
                 total += value * tokens
                 count += tokens
     finally:
         model.train(was_training)
     if count == 0:
         raise ValueError("Evaluation documents contain no target tokens.")
-    return total / count
+    return float(total / count)
 
 
 def model_config(args, vocab_size: int) -> dict:
@@ -498,6 +524,12 @@ def parse_args(argv: Sequence[str] | None = None):
         "--memory-span", type=int, default=2, help="Connected chronological chunks per backward (>=2)."
     )
     train.add_argument("--grad-accum-steps", type=int, default=1)
+    train.add_argument(
+        "--loss-chunk-size",
+        type=int,
+        default=256,
+        help="Token positions per recomputed vocabulary-logit block.",
+    )
     train.add_argument("--learning-rate", type=float, default=3e-4)
     train.add_argument("--weight-decay", type=float, default=0.01)
     train.add_argument("--grad-clip", type=float, default=1.0)
@@ -526,6 +558,7 @@ def parse_args(argv: Sequence[str] | None = None):
             "max_loaded_shards",
             "grad_clip",
             "learning_rate",
+            "loss_chunk_size",
         )
     ):
         parser.error(
@@ -587,7 +620,10 @@ def main() -> None:
             model = wrap_distributed_model(model, device=device)
         torch.manual_seed(args.seed + rank)
         optimizer = torch.optim.AdamW(
-            model.parameters(), lr=args.learning_rate, weight_decay=args.weight_decay
+            model.parameters(),
+            lr=args.learning_rate,
+            weight_decay=args.weight_decay,
+            fused=device.type == "cuda",
         )
         scaler = torch.cuda.amp.GradScaler() if args.precision == "fp16" else None
         start, state = 0, None
@@ -634,6 +670,7 @@ def main() -> None:
                 memory_span=args.memory_span,
                 grad_accum_steps=args.grad_accum_steps,
                 grad_clip=args.grad_clip,
+                loss_chunk_size=args.loss_chunk_size,
                 scaler=scaler,
             )
             record = dict(step=step, train_loss=loss, learning_rate=args.learning_rate)
@@ -646,7 +683,12 @@ def main() -> None:
                     dist.barrier()
                 if rank == 0:
                     record["val_loss"] = evaluate(
-                        model, val, device=device, precision=args.precision, limit=args.eval_documents
+                        model,
+                        val,
+                        device=device,
+                        precision=args.precision,
+                        limit=args.eval_documents,
+                        loss_chunk_size=args.loss_chunk_size,
                     )
                     record["val_ppl"] = math.exp(min(20.0, record["val_loss"]))
                 if world_size > 1:

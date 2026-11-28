@@ -1,0 +1,55 @@
+{
+  "baseline_commit": "8eb4c5c3b70aee01639221be43e16b34280efd71",
+  "before": {
+    "torch": "2.4.1+cpu",
+    "device": "cpu",
+    "threads": 1,
+    "vocab_size": 16384,
+    "dim": 128,
+    "seq_len": 256,
+    "batch_size": 2,
+    "memory_slots": [
+      128,
+      32,
+      8
+    ],
+    "context_layers": 2,
+    "inference_stages": 4,
+    "memory_span": 2,
+    "precision": "fp32",
+    "steps": 10,
+    "seconds_per_step": 0.8129129766000005,
+    "tokens_per_second": 1259.6674299417245,
+    "peak_rss_mib": 659.55078125,
+    "unique_saved_storage_mib": 244.55605697631836,
+    "peak_cuda_allocated_mib": null,
+    "loss": 9.72820520401001
+  },
+  "after": {
+    "torch": "2.4.1+cpu",
+    "device": "cpu",
+    "threads": 1,
+    "vocab_size": 16384,
+    "dim": 128,
+    "seq_len": 256,
+    "batch_size": 2,
+    "memory_slots": [
+      128,
+      32,
+      8
+    ],
+    "context_layers": 2,
+    "inference_stages": 4,
+    "memory_span": 2,
+    "precision": "fp32",
+    "steps": 10,
+    "seconds_per_step": 0.7307653554999888,
+    "tokens_per_second": 1401.270588832691,
+    "peak_rss_mib": 657.1953125,
+    "unique_saved_storage_mib": 243.43837356567383,
+    "peak_cuda_allocated_mib": null,
+    "loss": 9.728204727172852
+  },
+  "throughput_change_percent": 11.241313026368971,
+  "step_time_reduction_percent": 10.105340111999839
+}

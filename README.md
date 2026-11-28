@@ -188,6 +188,7 @@ support uses `--tokenizer hf_auto --hf-tokenizer-model PATH_OR_ID`.
 | `--learning-rate` | 0.0003 | Constant AdamW learning rate |
 | `--weight-decay` | 0.01 | AdamW weight decay |
 | `--grad-clip` | 1.0 | Gradient norm limit |
+| `--loss-chunk-size` | 256 | CUDA vocabulary-logit block size in token positions |
 | `--eval-interval` | 100 | Evaluate after this many optimizer updates |
 | `--checkpoint-interval` | 100 | Save `last.pt` at this interval and at the end |
 
@@ -198,6 +199,39 @@ shuffled between traversals. Memory is detached after each backward pass.
 If a row starts a new document on every chunk, it provides no cross-chunk
 writer signal. An update consumes `batch_size × memory_span × grad_accum_steps`
 chunks per rank. There is no epoch estimator or stage-dependent step budget.
+
+### Runtime optimizations
+
+Memory key/value projections are computed once per incoming snapshot and reused
+across inference stages. Inter-memory paths also share snapshot projections and
+requester queries. These caches are local to one forward and keep their autograd
+graphs; no runtime states are detached or stored inside the model. Context
+attention passes the causal hint to PyTorch's SDPA backend.
+
+On CUDA, the trainer skips the full vocabulary output and computes LM-head loss
+in `--loss-chunk-size` blocks. Only the projection and cross-entropy are
+recomputed during backward, bounding their vocabulary activation storage. For
+2048 token positions and vocabulary 16,384, one fp32 logits block goes from
+128 MiB to at most 16 MiB with the default 256-position blocks. This is a bound
+on one logits allocation, not a measured reduction in total VRAM. CPU uses one
+ordinary dense head loss because recomputation was slower in the measured CPU
+workload. Masking and the training objective remain the same.
+
+New CUDA runs select fused AdamW and use non-blocking batch copies. Loss logging
+copies a scalar to CPU once per optimizer step; evaluation avoids per-chunk loss
+copies and skips the final memory update in each document. Model parameter names
+and versioned checkpoint layout are unchanged. Execution tuning does not add
+new training stages or schedules.
+
+A single-thread CPU synthetic benchmark measured about 11% higher throughput
+(1260 to 1401 tokens/s); CPU peak RSS was essentially unchanged. CUDA speed,
+actual VRAM use, and multi-rank communication have not been measured. See the
+[optimization validation](reports/2026-11-28-training-optimization.md) for the
+workload, raw results, and numerical comparisons.
+
+```bash
+python scripts/benchmark_training.py --device cpu --steps 10 --warmup 3
+```
 
 ### Existing data and preprocessing
 
@@ -269,7 +303,8 @@ and backward, and writer gradients through the trainer's two-chunk loss path.
 Trainer tests cover chronological row state, lazy cache parity, exact resume,
 writer updates, fixed CLI options, and local DDP reducer bookkeeping.
 
-See [cleanup validation](reports/2026-11-28-training-cleanup.md) for current checks.
+See [cleanup validation](reports/2026-11-28-training-cleanup.md) and
+[optimization validation](reports/2026-11-28-training-optimization.md) for checks.
 
 Core code is in `src/jakal_net/`, training utilities in `scripts/`, architecture
 notes in `docs/`, and historical outputs in `artifacts/` and `reports/`.

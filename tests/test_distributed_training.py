@@ -1,3 +1,5 @@
+from contextlib import nullcontext
+from unittest.mock import patch
 from pathlib import Path
 import sys
 import unittest
@@ -13,6 +15,7 @@ from jakal_net import JakalNet
 from train_causal_memory_lm import DocumentBatcher, model_config, train_step, wrap_distributed_model
 from training_data import DocumentStore
 from test_training import configuration, documents
+from training_loss import _recomputed_lm_loss
 
 try:
     import torch.testing._internal.distributed.fake_pg
@@ -41,18 +44,29 @@ class DistributedTrainingTests(unittest.TestCase):
         optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
         batcher = DocumentBatcher(DocumentStore(documents()), 2, 13)
         state = None
+
+        def recomputed(hidden, weight, target, mask, chunk_size):
+            return _recomputed_lm_loss(hidden.flatten(0, -2), weight, target.flatten(), mask.flatten(), 4)
+
         for span, accumulation in ((2, 1), (3, 2), (2, 1)):
-            loss, state = train_step(
-                model,
-                batcher,
-                optimizer,
-                state,
-                device=torch.device("cpu"),
-                precision="fp32",
-                memory_span=span,
-                grad_accum_steps=accumulation,
-                grad_clip=1.0,
+            # Exercise the CUDA loss algorithm on CPU with the actual reducer.
+            context = (
+                patch("train_causal_memory_lm.chunked_lm_loss", side_effect=recomputed)
+                if span == 3
+                else nullcontext()
             )
+            with context:
+                loss, state = train_step(
+                    model,
+                    batcher,
+                    optimizer,
+                    state,
+                    device=torch.device("cpu"),
+                    precision="fp32",
+                    memory_span=span,
+                    grad_accum_steps=accumulation,
+                    grad_clip=1.0,
+                )
             self.assertTrue(torch.isfinite(torch.tensor(loss)))
             self.assertTrue(
                 all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())

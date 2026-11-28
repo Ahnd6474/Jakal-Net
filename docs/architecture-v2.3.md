@@ -57,6 +57,11 @@ projection after RMSNorm; no separate query generator is used.
    slower memory. Sum path-specific projected responses per requester.
 6. Apply one gated candidate update per requester and return the tensors.
 
+Within each snapshot, key/value projections are reused by all inference stages
+or inter-memory paths reading it. These per-forward tensors retain their
+original autograd connections; they are discarded before the next forward.
+This changes evaluation cost, not the JAttn equations or the memory schedule.
+
 Different memory dimensions map to the same per-head query space. Each memory
 owns its query/key/value projections. Each inference stage owns linear query
 projections, per-memory output projections, and its State FFN. Shared-stage
