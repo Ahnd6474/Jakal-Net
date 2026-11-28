@@ -22,9 +22,8 @@ See [README](../README.md) for equations, API, defaults, and training commands.
 | Bottom-up Consolidation | Memory Consolidation |
 | Top-down Propagation | Memory Refinement |
 
-The original shared knowledge-table model (`legacy_causal_memory_lm.py`) differs
-from both the older propagation designs and the current query-memory model.
-It is retained solely for existing experiments and checkpoint access.
+Earlier shared-table and propagation implementations are retained in Git
+history. They are absent from the current source tree.
 
 ## Dataflow
 
@@ -83,16 +82,20 @@ Caller responsibilities:
 - Detach after the desired training span, before reusing a graph after backward.
 - Persist both weights and explicit memory when resuming a live session.
 
-The default trainer uses two chunks per backward and the final chunk's LM loss.
+The trainer uses a fixed memory span (default two chunks) and the mean of
+all chunk losses, followed by one backward pass.
 This is necessary because logits are computed before new memory formation.
 Detaching after every chunk would leave the write/update-only parameters
-without a learning signal. Mixed-precision JAttn score calculation and L1
+without a learning signal. AdamW uses one constant learning rate; there are no
+curriculum stages or freezing schedules. Mixed-precision JAttn score calculation and L1
 normalization use float32; float64 is preserved for numerical gradient tests.
 
-## Checkpoint migration
+## Checkpoint and data compatibility
 
-There is no faithful automatic conversion from a learned dense slot relation
-matrix and per-layer traces to stateful JAttn modules. Old checkpoints must be
-loaded with `jakal_net.legacy_causal_memory_lm.CausalMemoryLM` and the original
-configuration. New models need fresh training. Unsupported old constructor
-keywords raise `TypeError` instead of silently selecting another architecture.
+Earlier learned relation matrices and per-layer traces have no faithful
+conversion to V2.3. Old implementations and experiment checkpoints can be used
+with their matching Git revisions. The simplified trainer starts new V2.3 runs
+and resumes only its own versioned checkpoints. Its checkpoint includes model
+and optimizer state, runtime memories, sampler positions, and RNG states.
+Existing flat-v2 tokenized data caches are independent of model architecture
+and remain supported by `scripts/training_data.py`.

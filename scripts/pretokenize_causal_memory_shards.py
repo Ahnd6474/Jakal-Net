@@ -11,11 +11,11 @@ from typing import Sequence
 
 import torch
 
-from train_causal_memory_lm import (
+from tokenizer_utils import build_tokenizer
+from training_data import (
     CAUSAL_DOC_SPECIAL_TOKENS,
     _record_to_document,
     build_special_token_id_map,
-    build_tokenizer,
     load_serialized_documents,
     save_pretokenized_bundle,
     summarize_documents,
@@ -23,10 +23,12 @@ from train_causal_memory_lm import (
     tokenize_documents,
     validate_flat_pretokenized_shard,
 )
-from lm_experiment_utils import _expand_sources
+from corpus_utils import _expand_sources
 
 
-def split_jsonl_sources_round_robin(*, sources: Sequence[str], raw_shard_dir: Path, num_shards: int) -> list[Path]:
+def split_jsonl_sources_round_robin(
+    *, sources: Sequence[str], raw_shard_dir: Path, num_shards: int
+) -> list[Path]:
     raw_shard_dir.mkdir(parents=True, exist_ok=True)
     shard_paths = [raw_shard_dir / f"raw_shard_{index:04d}.jsonl" for index in range(num_shards)]
     handles = [path.open("w", encoding="utf-8") for path in shard_paths]
@@ -66,11 +68,7 @@ def build_tokenizer_from_cache(
         text_path=None,
         tokenizer=tokenizer,
         subword_vocab_size=subword_vocab_size,
-        subword_model_type="bpe",
         tokenizer_prefix=tokenizer_prefix if tokenizer == "byte_bpe" else None,
-        subword_character_coverage=1.0,
-        subword_input_sentence_size=0,
-        subword_num_threads=0,
         user_defined_symbols=CAUSAL_DOC_SPECIAL_TOKENS if tokenizer == "byte_bpe" else (),
         hf_tokenizer_model=hf_tokenizer_model,
         hf_trust_remote_code=False,
@@ -252,7 +250,9 @@ def launch_parallel_shards(
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Offline sharded pretokenization for causal memory training.")
+    parser = argparse.ArgumentParser(
+        description="Offline sharded pretokenization for causal memory training."
+    )
     parser.add_argument("--mode", choices=("split", "build-shard", "orchestrate"), default="orchestrate")
     parser.add_argument("--jsonl-source", action="append", default=[])
     parser.add_argument("--raw-shard-dir")

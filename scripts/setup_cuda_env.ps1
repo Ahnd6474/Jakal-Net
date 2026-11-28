@@ -2,9 +2,7 @@ param(
     [string]$VenvPath = ".venv-cuda",
     [string]$PythonExe = "python",
     [string]$TorchVersion = "2.4.1",
-    [string]$TorchIndexUrl = "https://download.pytorch.org/whl/cu124",
-    [switch]$InstallToolkit,
-    [string]$ToolkitVersion = "12.6"
+    [string]$TorchIndexUrl = "https://download.pytorch.org/whl/cu124"
 )
 
 $ErrorActionPreference = "Stop"
@@ -25,19 +23,6 @@ if (-not (Test-Path $python)) {
 & $python -m pip install --upgrade pip
 & $python -m pip install -r $baseRequirements
 & $python -m pip install "torch==$TorchVersion" --index-url $TorchIndexUrl
-
-if ($InstallToolkit) {
-    $nvcc = Get-Command nvcc -ErrorAction SilentlyContinue
-    if ($null -eq $nvcc) {
-        & winget install --id Nvidia.CUDA --version $ToolkitVersion -e --accept-package-agreements --accept-source-agreements
-        if ($LASTEXITCODE -ne 0) {
-            throw (
-                "CUDA Toolkit installation failed with exit code $LASTEXITCODE. " +
-                "Run an elevated PowerShell session and approve the NVIDIA installer prompt."
-            )
-        }
-    }
-}
 
 Write-Host ""
 Write-Host "CUDA environment ready at $venvFullPath"

@@ -10,7 +10,7 @@ from torch.nn import functional as F
 
 from jakal_net.core import Layer
 from jakal_net.memory_state import (
-    MemoryScanOutput, ModelRecurrentState, ValueNormStateProjection,
+    MemoryScanOutput, ModelRecurrentState,
 )
 
 
@@ -219,7 +219,7 @@ class CausalMemoryLM(nn.Module):
 
     New states are formed only after inference and are returned explicitly.
     Carry them only to later chunks of the same document. Old trace-model
-    checkpoints/configurations are intentionally incompatible (see legacy module).
+    checkpoints/configurations are intentionally incompatible with V2.3.
     """
     def __init__(self, *, vocab_size: int, dim: int = 256, max_seq_len: int = 2048,
                  context_layers: int = 2, inference_stages: int = 4,
@@ -336,4 +336,3 @@ class CausalMemoryLM(nn.Module):
 
 
 JakalNet = CausalMemoryLM
-CausalHierarchicalMemoryLM = CausalMemoryLM

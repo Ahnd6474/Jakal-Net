@@ -10,7 +10,7 @@ from transformers import PreTrainedTokenizerFast
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from train_causal_memory_lm import _record_to_document, render_document_for_hf_tokenizer  # noqa: E402
+from training_data import _record_to_document, render_document_for_hf_tokenizer  # noqa: E402
 
 SPECIAL_TOKENS = ["<pad>", "<s>", "</s>", "<unk>", "<|im_start|>", "<|im_end|>"]
 

@@ -9,9 +9,9 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from train_causal_memory_lm import (  # noqa: E402
+from tokenizer_utils import build_tokenizer
+from training_data import (  # noqa: E402
     build_special_token_id_map,
-    build_tokenizer,
     load_serialized_documents,
     save_pretokenized_bundle,
     summarize_documents,
@@ -21,7 +21,9 @@ from train_causal_memory_lm import (  # noqa: E402
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build reusable pretokenized cache for causal memory LM training.")
+    parser = argparse.ArgumentParser(
+        description="Build reusable pretokenized cache for causal memory LM training."
+    )
     parser.add_argument("--jsonl-source", required=True, action="append")
     parser.add_argument("--tokenizer-dir", required=True)
     parser.add_argument("--output", required=True)
@@ -47,11 +49,7 @@ def main() -> None:
         text_path=None,
         tokenizer="hf_auto",
         subword_vocab_size=16384,
-        subword_model_type="bpe",
         tokenizer_prefix=None,
-        subword_character_coverage=1.0,
-        subword_input_sentence_size=0,
-        subword_num_threads=0,
         user_defined_symbols=(),
         hf_tokenizer_model=args.tokenizer_dir,
         hf_trust_remote_code=False,

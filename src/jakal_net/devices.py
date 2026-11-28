@@ -5,6 +5,8 @@ import torch
 
 def resolve_device(device_name: str) -> torch.device:
     normalized = device_name.strip().lower()
+    if normalized == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if normalized in {"cpu", "cuda"}:
         return torch.device(normalized)
     if normalized in {"directml", "dml"}:

@@ -3,13 +3,12 @@
 **Query-Coupled Hierarchical Memory Network** implemented in PyTorch.
 
 Jakal-Net combines a global softmax **Context Encoder**, a query-based
-**Inference Core**, and an independent, dynamic **Memory Network**. `JakalNet`,
-`CausalMemoryLM`, and `CausalHierarchicalMemoryLM` all select this architecture.
+**Inference Core**, and an independent, dynamic **Memory Network**. `JakalNet` and
+`CausalMemoryLM` select this architecture.
 
-The previous shared knowledge-table / dense-relation model is archived in
-`jakal_net.legacy_causal_memory_lm`. Its checkpoints and runtime states are
-incompatible with V2.3. Existing experiment results do not establish V2.3's
-accuracy, speed, or memory usefulness; those require new training runs.
+Earlier architectures and experiment launchers are available in Git history.
+The current source tree contains V2.3 only. Previous experiment results do not
+establish V2.3 quality or speed; fresh training is required.
 
 ## Installation
 
@@ -23,6 +22,11 @@ export PYTHONPATH=src
 Python 3.10+ is recommended. Install the PyTorch wheel appropriate for your CPU
 or CUDA environment. On Windows, activate `.venv\Scripts\Activate.ps1` and set
 `$env:PYTHONPATH = "src"`.
+
+Core training requires PyTorch and `tokenizers`. Install optional corpus and
+Hugging Face tools with `pip install -r requirements-data.txt`; install
+`tensorboard` separately to use `--tensorboard`. A CUDA compiler or vendored
+kernel library is not required.
 
 ## Quick start
 
@@ -156,51 +160,87 @@ not once to the combined effect of an entire chunk.
 
 ## Training
 
-The main trainer selects V2.3 by default:
+One training loop uses **AdamW with a constant learning rate**, a fixed batch
+size, and fixed chronological memory spans. Every chunk contributes an LM loss.
+There are no curriculum stages, parameter-freezing schedules, learning-rate
+schedules, optimizer variants, automatic batch-size searches, or training
+prefetch modes.
 
 ```bash
 PYTHONPATH=src python scripts/train_causal_memory_lm.py \
-  --text-file corpus.txt --device cuda --precision bf16 \
-  --dim 256 --context-layers 2 --inference-stages 4 \
-  --heads 4 --ff-dim 768 --batch-size 4 --seq-len 512 \
-  --memory-slots 256 64 16 --memory-update-rates 0.5 0.1 0.01 \
-  --curriculum-stage1-ratio 0 --curriculum-stage2-ratio 0 \
-  --curriculum-stage3-span 2
+  --text-file corpus.txt --steps 1000 \
+  --output-dir artifacts/training_runs/v2_3
 ```
 
-Use chronological document chunks with **at least two connected chunks per
-backward pass** to train the post-inference writer and memory update paths.
-The trainer defaults to stage 3 with a two-chunk span; it backpropagates the
-last chunk's loss through prior memory formation, then detaches state before
-the next training iteration. Reset document rows normally. If every row resets
-before chunk two, that span provides no writer learning signal. A single-chunk
-loss can train retrieval and inference, but cannot train the later writes.
+Use `--device cuda --precision bf16` on a compatible NVIDIA GPU. `--device auto`
+selects CUDA when available and CPU otherwise; fp32 is the portable default.
+`--jsonl-source` can be repeated for JSONL corpora, including dialogue records.
+Raw data uses a byte-BPE tokenizer by default; `--vocab-size` and
+`--tokenizer-prefix` control its vocabulary and cache. Optional Hugging Face
+support uses `--tokenizer hf_auto --hf-tokenizer-model PATH_OR_ID`.
 
-Epoch-size estimates include each stage's batch size **and document span**, so
-an iteration processing two batches counts both toward `--epochs`. Curriculum
-ratios weight their respective chunk consumption when sizing the run and its
-optimizer/LR schedules.
+| Training option | Default | Meaning |
+| --- | --- | --- |
+| `--steps` | 1000 | Total optimizer updates, including restored updates |
+| `--batch-size` | 4 | Independent document streams per rank |
+| `--memory-span` | 2 | Connected chronological chunks per backward pass |
+| `--grad-accum-steps` | 1 | Spans accumulated per optimizer update |
+| `--learning-rate` | 0.0003 | Constant AdamW learning rate |
+| `--weight-decay` | 0.01 | AdamW weight decay |
+| `--grad-clip` | 1.0 | Gradient norm limit |
+| `--eval-interval` | 100 | Evaluate after this many optimizer updates |
+| `--checkpoint-interval` | 100 | Save `last.pt` at this interval and at the end |
 
-For V2.3 DDP training, memory-free warmup skips memory formation and enables
-unused-parameter detection. Intermediate chunk forwards defer synchronization
-until the final chunk's backward; gradient accumulation retains its outer
-`no_sync` policy. Reducer regression tests cover repeated warmup steps, the
-transition to connected-memory training, and gradient accumulation using one
-local rank with an identity communication hook. Multi-rank communication and
-CUDA execution remain unvalidated.
+Memory spans must contain **at least two connected chunks** so later losses
+train the earlier post-inference writer. Each batch row keeps its own document
+and advances in order; rows reset when their documents end. Document order is
+shuffled between traversals. Memory is detached after each backward pass.
+If a row starts a new document on every chunk, it provides no cross-chunk
+writer signal. An update consumes `batch_size × memory_span × grad_accum_steps`
+chunks per rank. There is no epoch estimator or stage-dependent step budget.
 
-`--share-inference-weights`, `--memory-dims`, and the options above configure the
-new model. `--transformer-heads` remains an alias for `--heads`.
-`--model-kind transformer` selects the comparison Transformer. Use
-`--model-kind legacy_causal_memory` for the old shared-table architecture and
-its `--knowledge-*`, `--s-layers`, `--prediction-layers`, and legacy FFN options.
-These legacy architecture options do not configure V2.3. The existing
-`train_kaggle_tpu_hop1.py` entry point and old launch scripts are historical
-experiments; the TPU entry point explicitly imports the archived model.
+### Existing data and preprocessing
 
-Native propagation kernels in `native/` implement earlier architectures and
-are not used by V2.3. CPU tests do not establish CUDA, TPU, distributed-training,
-or compiled execution parity.
+`--pretokenized-path cache.pt` reads one existing flat-v2 tokenized cache.
+`--pretokenized-dir shards/` indexes existing flat-v2 shards and loads token
+tensors lazily through one cache; `--max-loaded-shards` defaults to 2.
+`--seq-len` must match the stored chunk length.
+
+Corpus builders, `train_hf_fast_bpe_tokenizer.py`, `build_pretokenized_cache.py`,
+and `pretokenize_causal_memory_shards.py` remain available. Their parsing,
+tokenization, masks, and cache serialization live in `scripts/training_data.py`
+and no longer import the trainer. Offline data preparation can still use
+workers; it does not add alternate execution paths to the training loop.
+
+### Evaluation and resume
+
+Validation uses held-out documents, resets memory for each document, and
+reports token-weighted loss. A single long input document is split into
+disjoint chronological chunk groups when there are no separate documents.
+`history.jsonl` records losses and the constant LR. `--tensorboard` optionally
+writes the same scalar metrics.
+
+Resume with the same data, tokenizer, model, and fixed training arguments:
+
+```bash
+PYTHONPATH=src python scripts/train_causal_memory_lm.py \
+  --text-file corpus.txt --steps 2000 \
+  --output-dir artifacts/training_runs/v2_3 \
+  --resume artifacts/training_runs/v2_3/last.pt
+```
+
+A checkpoint includes weights, AdamW state, runtime memory, document-row
+positions, shuffle state, and random-number states. Resume checks its model
+and training configuration and its source-file fingerprint. Dropout training
+has an exact CPU resume regression test. Checkpoints from earlier trainer
+implementations are incompatible; flat-v2 data caches remain usable.
+
+`torchrun` is supported through its standard rank environment variables.
+Each rank saves its own `last.rankN.pt` alongside rank 0's `last.pt`; preserve
+all files and the same world size for resume. Intermediate chunk forwards and
+accumulation steps defer DDP synchronization until their shared backward.
+Local reducer tests use one rank and an identity communication hook; actual
+multi-rank communication, CUDA/TPU parity, and compiled execution are unverified.
 
 ## Complexity and limitations
 
@@ -226,7 +266,10 @@ PYTHONPATH=src python scripts/smoke_test.py --device cpu
 Tests cover JAttn math and gradients, causality, independent batch state,
 resets, distinct memory widths, sharing, checkpoint round trips, bf16 forward
 and backward, and writer gradients through the trainer's two-chunk loss path.
-The archived implementation retains separate regression tests.
+Trainer tests cover chronological row state, lazy cache parity, exact resume,
+writer updates, fixed CLI options, and local DDP reducer bookkeeping.
+
+See [cleanup validation](reports/2026-11-28-training-cleanup.md) for current checks.
 
 Core code is in `src/jakal_net/`, training utilities in `scripts/`, architecture
 notes in `docs/`, and historical outputs in `artifacts/` and `reports/`.
